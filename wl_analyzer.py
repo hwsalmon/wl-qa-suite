@@ -1,0 +1,1500 @@
+#!/usr/bin/env python3
+"""
+Winston-Lutz Analysis Application
+
+Analyzes RTIMAGE DICOM files to measure the offset between the radiation
+field center and the BB position.
+"""
+
+import sys
+import re
+import json
+from pathlib import Path
+from dataclasses import dataclass, field
+from typing import Optional
+from datetime import datetime
+import numpy as np
+from scipy import ndimage
+import pydicom
+from pydicom.uid import ImplicitVRLittleEndian
+from io import BytesIO
+
+from PySide6.QtWidgets import (
+    QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
+    QTableWidget, QTableWidgetItem, QPushButton, QLabel, QFileDialog,
+    QGroupBox, QSplitter, QHeaderView, QMessageBox, QProgressDialog,
+    QComboBox, QSpinBox, QDoubleSpinBox, QFormLayout, QDialog, QDialogButtonBox,
+    QMenuBar, QMenu, QCheckBox, QLineEdit,
+)
+from PySide6.QtCore import Qt
+from PySide6.QtGui import QAction
+import matplotlib
+matplotlib.use('Qt5Agg')
+from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
+from matplotlib.figure import Figure
+import matplotlib.pyplot as plt
+
+from wl_correction import WLMeasurement, find_bb_position, WLCorrectionResult
+
+# PDF generation imports
+try:
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import letter
+    from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
+    from reportlab.lib.units import inch
+    from reportlab.platypus import (
+        SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, Image, PageBreak,
+        KeepTogether
+    )
+    REPORTLAB_AVAILABLE = True
+except ImportError:
+    REPORTLAB_AVAILABLE = False
+
+
+@dataclass
+class WLResult:
+    """Result of Winston-Lutz analysis for a single image."""
+    file_path: Path
+    gantry_angle: float
+    collimator_angle: float
+    table_angle: float
+    bb_center: tuple[float, float]  # (row, col) in pixels
+    field_center: tuple[float, float]  # (row, col) in pixels
+    offset_u: float  # mm (image column direction)
+    offset_v: float  # mm (image row direction)
+    offset_2d: float  # mm (total 2D offset in image plane)
+    pixel_spacing: float  # mm at isocenter
+    image_array: np.ndarray
+    # Field corners for rotated rectangle display [(row, col), ...]
+    field_corners: list = field(default_factory=list)
+
+
+class WLAnalyzer:
+    """Analyzes Winston-Lutz test images."""
+
+    DEFAULT_SAD_MM = 1000.0
+    DEFAULT_SID_MM = 1600.0
+    DEFAULT_FIELD_THRESHOLD = 45000
+    DEFAULT_BB_SEARCH_RADIUS_MM = 10.0
+    DEFAULT_FIELD_SIZE_MM = 20.0
+    DEFAULT_PIXEL_SPACING_MM = 0.25  # At isocenter
+
+    def __init__(self, sad_mm: float = None, field_size_mm: float = None,
+                 field_width_mm: float = None, field_height_mm: float = None,
+                 pixel_spacing_override: float = None, field_threshold: int = None,
+                 bb_search_radius_mm: float = None):
+        self.results: list[WLResult] = []
+        self.sad_mm = sad_mm if sad_mm is not None else self.DEFAULT_SAD_MM
+        default = field_size_mm if field_size_mm is not None else self.DEFAULT_FIELD_SIZE_MM
+        self.field_width_mm = field_width_mm if field_width_mm is not None else default
+        self.field_height_mm = field_height_mm if field_height_mm is not None else default
+        self.field_size_mm = self.field_width_mm  # legacy reference
+        self.pixel_spacing_override = pixel_spacing_override  # None = use DICOM value
+        self.field_threshold = field_threshold if field_threshold is not None else self.DEFAULT_FIELD_THRESHOLD
+        self.bb_search_radius_mm = bb_search_radius_mm if bb_search_radius_mm is not None else self.DEFAULT_BB_SEARCH_RADIUS_MM
+
+    def load_dicom(self, file_path: Path) -> tuple[pydicom.Dataset, np.ndarray]:
+        """Load a DICOM file and return the dataset and pixel array."""
+        ds = pydicom.dcmread(file_path, force=True)
+        if not hasattr(ds, 'file_meta') or ds.file_meta is None:
+            ds.file_meta = pydicom.dataset.FileMetaDataset()
+        if 'TransferSyntaxUID' not in ds.file_meta:
+            ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
+        return ds, ds.pixel_array
+
+    def find_field_center(self, image: np.ndarray, pixel_spacing_iso: float,
+                          collimator_angle: float = 0.0) -> dict:
+        """
+        Find the center of the radiation field using edge detection.
+        Handles rotated collimator angles.
+        """
+        field_mask = image < self.field_threshold
+        field_mask = ndimage.binary_fill_holes(field_mask)
+        field_mask = ndimage.binary_opening(field_mask, iterations=2)
+        field_mask = ndimage.binary_closing(field_mask, iterations=2)
+
+        if field_mask.sum() == 0:
+            return {
+                'center_row': image.shape[0] / 2,
+                'center_col': image.shape[1] / 2,
+                'corners': [],
+            }
+
+        rows, cols = np.where(field_mask)
+
+        # For rotated collimator, rotate coordinates to align with field edges
+        coll_rad = np.radians(collimator_angle)
+        cos_c, sin_c = np.cos(coll_rad), np.sin(coll_rad)
+
+        # Get centroid as rotation origin
+        centroid_row = np.mean(rows)
+        centroid_col = np.mean(cols)
+
+        # Rotate field points to collimator-aligned coordinates
+        rows_centered = rows - centroid_row
+        cols_centered = cols - centroid_col
+
+        # Rotate by -collimator_angle to align field with axes
+        rows_rot = rows_centered * cos_c + cols_centered * sin_c
+        cols_rot = -rows_centered * sin_c + cols_centered * cos_c
+
+        # Find edges in rotated coordinate system
+        unique_rows_rot = np.unique(np.round(rows_rot, 1))
+        row_range = unique_rows_rot[len(unique_rows_rot)//4 : 3*len(unique_rows_rot)//4]
+
+        left_edges = []
+        right_edges = []
+        for r in row_range:
+            mask = np.abs(rows_rot - r) < 1.0
+            if mask.sum() > 0:
+                col_vals = cols_rot[mask]
+                left_edges.append(col_vals.min())
+                right_edges.append(col_vals.max())
+
+        unique_cols_rot = np.unique(np.round(cols_rot, 1))
+        col_range = unique_cols_rot[len(unique_cols_rot)//4 : 3*len(unique_cols_rot)//4]
+
+        top_edges = []
+        bottom_edges = []
+        for c in col_range:
+            mask = np.abs(cols_rot - c) < 1.0
+            if mask.sum() > 0:
+                row_vals = rows_rot[mask]
+                top_edges.append(row_vals.min())
+                bottom_edges.append(row_vals.max())
+
+        # Median edge positions in rotated coordinates
+        left_edge_rot = np.median(left_edges) if left_edges else 0
+        right_edge_rot = np.median(right_edges) if right_edges else 0
+        top_edge_rot = np.median(top_edges) if top_edges else 0
+        bottom_edge_rot = np.median(bottom_edges) if bottom_edges else 0
+
+        # Center in rotated coordinates
+        center_col_rot = (left_edge_rot + right_edge_rot) / 2
+        center_row_rot = (top_edge_rot + bottom_edge_rot) / 2
+
+        # Rotate center back to image coordinates
+        center_row = center_row_rot * cos_c - center_col_rot * sin_c + centroid_row
+        center_col = center_row_rot * sin_c + center_col_rot * cos_c + centroid_col
+
+        # Store corners for display (in image coordinates)
+        corners_rot = np.array([
+            [top_edge_rot, left_edge_rot],
+            [top_edge_rot, right_edge_rot],
+            [bottom_edge_rot, right_edge_rot],
+            [bottom_edge_rot, left_edge_rot],
+        ])
+
+        corners_img = []
+        for r_rot, c_rot in corners_rot:
+            r_img = r_rot * cos_c - c_rot * sin_c + centroid_row
+            c_img = r_rot * sin_c + c_rot * cos_c + centroid_col
+            corners_img.append((r_img, c_img))
+
+        return {
+            'center_row': float(center_row),
+            'center_col': float(center_col),
+            'corners': corners_img,
+        }
+
+    def find_bb_center(self, image: np.ndarray, field: dict,
+                       pixel_spacing_iso: float) -> tuple[float, float]:
+        """Find the BB center (brightest in-field spot within search radius of field center)."""
+        fc_row = field['center_row']
+        fc_col = field['center_col']
+        search_radius_px = int(self.bb_search_radius_mm / pixel_spacing_iso)
+
+        r_min = max(0, int(fc_row - search_radius_px))
+        r_max = min(image.shape[0], int(fc_row + search_radius_px))
+        c_min = max(0, int(fc_col - search_radius_px))
+        c_max = min(image.shape[1], int(fc_col + search_radius_px))
+
+        roi = image[r_min:r_max, c_min:c_max].astype(float)
+
+        # Zero out background pixels (above threshold) so smoothing doesn't
+        # pull the peak towards the bright region outside the radiation field
+        roi_in_field = roi.copy()
+        roi_in_field[roi >= self.field_threshold] = 0
+
+        # If masking wiped everything, fall back to unmasked ROI
+        if roi_in_field.max() == 0:
+            roi_in_field = roi
+
+        roi_smooth = ndimage.gaussian_filter(roi_in_field, sigma=3)
+
+        max_idx = np.unravel_index(np.argmax(roi_smooth), roi_smooth.shape)
+
+        # Refine with weighted centroid
+        refine_size = 10
+        lr1 = max(0, max_idx[0] - refine_size)
+        lr2 = min(roi.shape[0], max_idx[0] + refine_size)
+        lc1 = max(0, max_idx[1] - refine_size)
+        lc2 = min(roi.shape[1], max_idx[1] + refine_size)
+
+        local_roi = roi_smooth[lr1:lr2, lc1:lc2]
+        weights = local_roi - local_roi.min()
+        if weights.max() > 0:
+            weights = weights / weights.max()
+            weights[weights < 0.5] = 0
+            if weights.sum() > 0:
+                rows, cols = np.mgrid[0:local_roi.shape[0], 0:local_roi.shape[1]]
+                total = weights.sum()
+                return (r_min + lr1 + (rows * weights).sum() / total,
+                        c_min + lc1 + (cols * weights).sum() / total)
+
+        return (r_min + max_idx[0], c_min + max_idx[1])
+
+    def _parse_angles_from_description(self, description: str) -> tuple[float, float, float]:
+        """Parse G###-C###-T### from SeriesDescription or StudyDescription."""
+        gantry, collimator, table = 0.0, 0.0, 0.0
+        if description:
+            # Match pattern like G000-C045-T045 or G180-C000-T000
+            match = re.search(r'G(\d{3})-C(\d{3})-T(\d{3})', description)
+            if match:
+                gantry = float(match.group(1))
+                collimator = float(match.group(2))
+                table = float(match.group(3))
+        return gantry, collimator, table
+
+    def analyze_image(self, file_path: Path) -> Optional[WLResult]:
+        """Analyze a single Winston-Lutz image."""
+        try:
+            ds, image = self.load_dicom(file_path)
+
+            # Try to get angles from SeriesDescription first (more reliable)
+            series_desc = getattr(ds, 'SeriesDescription', '')
+            study_desc = getattr(ds, 'StudyDescription', '')
+
+            gantry, collimator, table = self._parse_angles_from_description(series_desc)
+            if gantry == 0 and collimator == 0 and table == 0:
+                gantry, collimator, table = self._parse_angles_from_description(study_desc)
+
+            # Fall back to DICOM angles if parsing failed
+            if gantry == 0 and collimator == 0 and table == 0:
+                gantry = float(getattr(ds, 'GantryAngle', 0) or 0)
+                collimator = float(getattr(ds, 'BeamLimitingDeviceAngle', 0) or 0)
+                table = float(getattr(ds, 'PatientSupportAngle', 0) or 0)
+
+            sid = float(ds.RTImageSID)
+            sad = self.sad_mm
+
+            # Use override pixel spacing if set, otherwise calculate from DICOM
+            if self.pixel_spacing_override is not None:
+                pixel_spacing_iso = self.pixel_spacing_override
+            else:
+                pixel_spacing_det = float(ds.ImagePlanePixelSpacing[0])
+                pixel_spacing_iso = pixel_spacing_det * sad / sid
+
+            field = self.find_field_center(image, pixel_spacing_iso, collimator)
+            bb_center = self.find_bb_center(image, field, pixel_spacing_iso)
+
+            offset_row = (bb_center[0] - field['center_row']) * pixel_spacing_iso
+            offset_col = (bb_center[1] - field['center_col']) * pixel_spacing_iso
+
+            offset_u = offset_col
+            offset_v = offset_row
+            offset_2d = np.sqrt(offset_u**2 + offset_v**2)
+
+            field_corners = field.get('corners', [])
+
+            return WLResult(
+                file_path=file_path,
+                gantry_angle=gantry,
+                collimator_angle=collimator,
+                table_angle=table,
+                bb_center=bb_center,
+                field_center=(field['center_row'], field['center_col']),
+                offset_u=offset_u,
+                offset_v=offset_v,
+                offset_2d=offset_2d,
+                pixel_spacing=pixel_spacing_iso,
+                image_array=image,
+                field_corners=field_corners,
+            )
+        except Exception as e:
+            print(f"Error analyzing {file_path}: {e}")
+            import traceback
+            traceback.print_exc()
+            return None
+
+    def analyze_folder(self, folder_path: Path, progress_callback=None) -> list[WLResult]:
+        """Analyze all DICOM files in a folder."""
+        self.results = []
+        dcm_files = list(folder_path.rglob("*.dcm"))
+
+        for i, dcm_file in enumerate(dcm_files):
+            if progress_callback:
+                progress_callback(i + 1, len(dcm_files), dcm_file.name)
+            result = self.analyze_image(dcm_file)
+            if result:
+                self.results.append(result)
+
+        self.results.sort(key=lambda r: (r.gantry_angle, r.collimator_angle, r.table_angle))
+        return self.results
+
+    def get_summary(self) -> dict:
+        """Get summary statistics of the analysis."""
+        if not self.results:
+            return {}
+
+        offsets_2d = [r.offset_2d for r in self.results]
+
+        return {
+            "num_images": len(self.results),
+            "mean_offset_2d": np.mean(offsets_2d),
+            "max_offset_2d": np.max(offsets_2d),
+            "std_offset_2d": np.std(offsets_2d),
+        }
+
+
+class AngleEditDialog(QDialog):
+    """Dialog for manually editing angles for a result."""
+
+    def __init__(self, result: WLResult, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Edit Angles")
+        self.result = result
+
+        layout = QFormLayout(self)
+
+        self.gantry_spin = QDoubleSpinBox()
+        self.gantry_spin.setRange(0, 360)
+        self.gantry_spin.setDecimals(1)
+        self.gantry_spin.setValue(result.gantry_angle)
+        layout.addRow("Gantry:", self.gantry_spin)
+
+        self.coll_spin = QDoubleSpinBox()
+        self.coll_spin.setRange(0, 360)
+        self.coll_spin.setDecimals(1)
+        self.coll_spin.setValue(result.collimator_angle)
+        layout.addRow("Collimator:", self.coll_spin)
+
+        self.table_spin = QDoubleSpinBox()
+        self.table_spin.setRange(0, 360)
+        self.table_spin.setDecimals(1)
+        self.table_spin.setValue(result.table_angle)
+        layout.addRow("Table:", self.table_spin)
+
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def get_angles(self) -> tuple[float, float, float]:
+        return (self.gantry_spin.value(), self.coll_spin.value(), self.table_spin.value())
+
+
+class SettingsDialog(QDialog):
+    """Dialog for configuring analysis settings."""
+
+    def __init__(self, settings: dict, parent=None):
+        super().__init__(parent)
+        self.setWindowTitle("Settings")
+        self.settings = settings.copy()
+
+        layout = QFormLayout(self)
+
+        # Field size (width x height)
+        self.field_width_spin = QDoubleSpinBox()
+        self.field_width_spin.setRange(5, 200)
+        self.field_width_spin.setDecimals(1)
+        self.field_width_spin.setSuffix(" mm")
+        self.field_width_spin.setValue(settings.get('field_width_mm', settings.get('field_size_mm', 20.0)))
+        layout.addRow("Radiation Field Width (X):", self.field_width_spin)
+
+        self.field_height_spin = QDoubleSpinBox()
+        self.field_height_spin.setRange(5, 200)
+        self.field_height_spin.setDecimals(1)
+        self.field_height_spin.setSuffix(" mm")
+        self.field_height_spin.setValue(settings.get('field_height_mm', settings.get('field_size_mm', 20.0)))
+        layout.addRow("Radiation Field Height (Y):", self.field_height_spin)
+
+        # Pixel spacing override
+        self.pixel_override_check = QCheckBox("Override DICOM pixel spacing")
+        self.pixel_override_check.setChecked(settings.get('pixel_spacing_override') is not None)
+        self.pixel_override_check.stateChanged.connect(self._on_pixel_override_changed)
+        layout.addRow(self.pixel_override_check)
+
+        self.pixel_spacing_spin = QDoubleSpinBox()
+        self.pixel_spacing_spin.setRange(0.01, 5.0)
+        self.pixel_spacing_spin.setDecimals(3)
+        self.pixel_spacing_spin.setSuffix(" mm/pixel")
+        self.pixel_spacing_spin.setValue(settings.get('pixel_spacing_override') or 0.25)
+        self.pixel_spacing_spin.setEnabled(self.pixel_override_check.isChecked())
+        layout.addRow("Pixel Spacing (at isocenter):", self.pixel_spacing_spin)
+
+        # SAD
+        self.sad_spin = QSpinBox()
+        self.sad_spin.setRange(500, 2000)
+        self.sad_spin.setSuffix(" mm")
+        self.sad_spin.setValue(int(settings.get('sad_mm', 1000)))
+        layout.addRow("SAD (Source-Axis Distance):", self.sad_spin)
+
+        # SID info label
+        sid_label = QLabel("Note: SID is read from DICOM (typically 1600mm for Elekta)")
+        sid_label.setStyleSheet("color: gray; font-size: 10px;")
+        layout.addRow(sid_label)
+
+        # Field threshold
+        self.threshold_spin = QSpinBox()
+        self.threshold_spin.setRange(10000, 60000)
+        self.threshold_spin.setValue(settings.get('field_threshold', 45000))
+        layout.addRow("Field Detection Threshold:", self.threshold_spin)
+
+        # BB search radius
+        self.bb_radius_spin = QDoubleSpinBox()
+        self.bb_radius_spin.setRange(1, 50)
+        self.bb_radius_spin.setDecimals(1)
+        self.bb_radius_spin.setSuffix(" mm")
+        self.bb_radius_spin.setValue(settings.get('bb_search_radius_mm', 10.0))
+        layout.addRow("BB Search Radius:", self.bb_radius_spin)
+
+        # Buttons
+        buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
+        layout.addRow(buttons)
+
+    def _on_pixel_override_changed(self, state):
+        self.pixel_spacing_spin.setEnabled(self.pixel_override_check.isChecked())
+
+    def get_settings(self) -> dict:
+        return {
+            'field_width_mm': self.field_width_spin.value(),
+            'field_height_mm': self.field_height_spin.value(),
+            'pixel_spacing_override': self.pixel_spacing_spin.value() if self.pixel_override_check.isChecked() else None,
+            'sad_mm': self.sad_spin.value(),
+            'field_threshold': self.threshold_spin.value(),
+            'bb_search_radius_mm': self.bb_radius_spin.value(),
+        }
+
+
+class ImageCanvas(FigureCanvas):
+    """Matplotlib canvas for displaying DICOM images with overlays."""
+
+    def __init__(self, parent=None):
+        self.fig = Figure(figsize=(6, 6), dpi=100)
+        self.ax = self.fig.add_subplot(111)
+        super().__init__(self.fig)
+        self.setParent(parent)
+
+    def display_result(self, result: WLResult, field_width_mm: float = 40.0,
+                       field_height_mm: float = None):
+        """Display an image with analysis overlays, zoomed to radiation field."""
+        if field_height_mm is None:
+            field_height_mm = field_width_mm
+        self.ax.clear()
+        self.ax.imshow(result.image_array, cmap='gray')
+
+        # Draw detected field edges as rotated polygon
+        if result.field_corners and len(result.field_corners) == 4:
+            from matplotlib.patches import Polygon
+            corners_xy = [(c[1], c[0]) for c in result.field_corners]
+            poly = Polygon(corners_xy, fill=False, color='cyan', linewidth=1.5,
+                          linestyle='--', label='Field Edges')
+            self.ax.add_patch(poly)
+
+        self.ax.plot(result.field_center[1], result.field_center[0],
+                     'g+', markersize=20, markeredgewidth=2, label='Field Center')
+        self.ax.plot(result.bb_center[1], result.bb_center[0],
+                     'r+', markersize=20, markeredgewidth=2, label='BB Center')
+        self.ax.plot([result.field_center[1], result.bb_center[1]],
+                     [result.field_center[0], result.bb_center[0]], 'y-', linewidth=2)
+
+        circle_field = plt.Circle((result.field_center[1], result.field_center[0]),
+                                   20, fill=False, color='green', linewidth=2)
+        circle_bb = plt.Circle((result.bb_center[1], result.bb_center[0]),
+                               15, fill=False, color='red', linewidth=2)
+        self.ax.add_patch(circle_field)
+        self.ax.add_patch(circle_bb)
+
+        self.ax.set_title(
+            f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} T{result.table_angle:.0f}\n"
+            f"Offset: {result.offset_2d:.2f} mm")
+        self.ax.legend(loc='upper right', fontsize=8)
+        self.fig.tight_layout()
+
+        # Set zoom AFTER tight_layout so it isn't overridden
+        field_half_w_px = field_width_mm / result.pixel_spacing / 2 * 1.2
+        field_half_h_px = field_height_mm / result.pixel_spacing / 2 * 1.2
+        fc_row, fc_col = result.field_center
+        self.ax.set_xlim(fc_col - field_half_w_px, fc_col + field_half_w_px)
+        self.ax.set_ylim(fc_row + field_half_h_px, fc_row - field_half_h_px)
+        self.draw()
+
+
+class WLAnalyzerWindow(QMainWindow):
+    """Main window for Winston-Lutz analysis application."""
+
+    CONFIG_PATH = Path(__file__).parent / '.wl_analyzer_config.json'
+
+    def __init__(self):
+        super().__init__()
+        self.analyzer = WLAnalyzer()
+        self.current_results: list[WLResult] = []
+        self.excluded_indices: set[int] = set()
+        self.correction_result: Optional[WLCorrectionResult] = None
+        # Default settings
+        self.settings = {
+            'field_width_mm': 20.0,
+            'field_height_mm': 20.0,
+            'pixel_spacing_override': None,
+            'sad_mm': 1000,
+            'field_threshold': 45000,
+            'bb_search_radius_mm': 10.0,
+            'last_folder': '',
+        }
+        self._load_settings()
+        self._setup_ui()
+        self._setup_menu()
+
+    def _load_settings(self):
+        """Load persisted settings from config file, merging over defaults."""
+        try:
+            if self.CONFIG_PATH.exists():
+                saved = json.loads(self.CONFIG_PATH.read_text())
+                self.settings.update({k: v for k, v in saved.items() if k in self.settings})
+        except Exception:
+            pass  # ignore corrupt config
+
+    def _save_settings(self):
+        """Persist current settings to config file."""
+        try:
+            self.CONFIG_PATH.write_text(json.dumps(self.settings, indent=2))
+        except Exception:
+            pass
+
+    def _active_results(self) -> list:
+        """Return results that are not excluded."""
+        return [r for i, r in enumerate(self.current_results)
+                if i not in self.excluded_indices]
+
+    def _update_summary_and_status(self):
+        """Recompute summary labels and status bar from active (non-excluded) results."""
+        active = self._active_results()
+        if not active:
+            for key in self.summary_labels:
+                self.summary_labels[key].setText(f"{key}: --")
+            self.status_label.setText("")
+            return
+
+        offsets_2d = [r.offset_2d for r in active]
+        n = len(active)
+        mean_2d = float(np.mean(offsets_2d))
+        max_2d = float(np.max(offsets_2d))
+
+        self.summary_labels["Images Analyzed"].setText(f"Images Analyzed: {n}")
+        self.summary_labels["Mean Offset (2D)"].setText(f"Mean Offset (2D): {mean_2d:.2f} mm")
+        self.summary_labels["Max Offset (2D)"].setText(f"Max Offset (2D): {max_2d:.2f} mm")
+
+        if max_2d <= 1.0:
+            self.status_label.setText(f"Max offset: {max_2d:.2f} mm")
+            self.status_label.setStyleSheet(
+                "font-size: 14pt; font-weight: bold; padding: 10px; "
+                "background-color: #90EE90; color: #006400;")
+        else:
+            self.status_label.setText(f"Max offset: {max_2d:.2f} mm")
+            self.status_label.setStyleSheet(
+                "font-size: 14pt; font-weight: bold; padding: 10px; "
+                "background-color: #FFB6C1; color: #8B0000;")
+
+    def _setup_menu(self):
+        """Create the menu bar."""
+        menubar = self.menuBar()
+
+        # File menu
+        file_menu = menubar.addMenu("File")
+
+        load_action = QAction("Load Folder...", self)
+        load_action.setShortcut("Ctrl+O")
+        load_action.triggered.connect(self._load_folder)
+        file_menu.addAction(load_action)
+
+        file_menu.addSeparator()
+
+        self.export_pdf_action = QAction("Export PDF Report...", self)
+        self.export_pdf_action.setShortcut("Ctrl+P")
+        self.export_pdf_action.triggered.connect(self._export_pdf_report)
+        self.export_pdf_action.setEnabled(False)
+        file_menu.addAction(self.export_pdf_action)
+
+        file_menu.addSeparator()
+
+        quit_action = QAction("Quit", self)
+        quit_action.setShortcut("Ctrl+Q")
+        quit_action.triggered.connect(self.close)
+        file_menu.addAction(quit_action)
+
+        # Setup menu
+        setup_menu = menubar.addMenu("Setup")
+
+        settings_action = QAction("Settings...", self)
+        settings_action.setShortcut("Ctrl+,")
+        settings_action.triggered.connect(self._show_settings)
+        setup_menu.addAction(settings_action)
+
+    def _show_settings(self):
+        """Show the settings dialog."""
+        dialog = SettingsDialog(self.settings, self)
+        if dialog.exec() == QDialog.Accepted:
+            self.settings = dialog.get_settings()
+            self._save_settings()
+            # Sync front-page spinboxes (block signals to avoid double-refresh)
+            self.field_width_spinbox.blockSignals(True)
+            self.field_height_spinbox.blockSignals(True)
+            self.field_width_spinbox.setValue(self.settings['field_width_mm'])
+            self.field_height_spinbox.setValue(self.settings['field_height_mm'])
+            self.field_width_spinbox.blockSignals(False)
+            self.field_height_spinbox.blockSignals(False)
+            # If data is loaded, offer to recalculate
+            if self.current_results:
+                reply = QMessageBox.question(
+                    self, "Recalculate",
+                    "Settings changed. Reload and recalculate all images?",
+                    QMessageBox.Yes | QMessageBox.No
+                )
+                if reply == QMessageBox.Yes:
+                    self._reload_current_folder()
+                else:
+                    self._on_field_size_changed()
+
+    def _reload_current_folder(self):
+        """Reload the current folder with new settings."""
+        if self.current_results:
+            folder_path = self.current_results[0].file_path.parent
+            # Walk up to find the root folder (in case of nested structure)
+            while folder_path.name.startswith('1.2.840'):
+                folder_path = folder_path.parent
+            self._analyze_folder(folder_path)
+
+    def _setup_ui(self):
+        self.setWindowTitle("Winston-Lutz Analyzer")
+        self.setMinimumSize(1200, 800)
+
+        central = QWidget()
+        self.setCentralWidget(central)
+        layout = QHBoxLayout(central)
+
+        # Left panel - Image display
+        left_panel = QWidget()
+        left_layout = QVBoxLayout(left_panel)
+        self.canvas = ImageCanvas(self)
+        left_layout.addWidget(self.canvas)
+
+        # Right panel - Controls and results
+        right_panel = QWidget()
+        right_layout = QVBoxLayout(right_panel)
+
+        # Machine configuration
+        config_group = QGroupBox("Machine Configuration")
+        config_layout = QFormLayout(config_group)
+
+        self.machine_combo = QComboBox()
+        self.machine_combo.addItem("Elekta Versa HD (SAD=1000mm)", 1000)
+        self.machine_combo.addItem("Varian TrueBeam (SAD=1000mm)", 1000)
+        self.machine_combo.addItem("Custom...", 0)
+        self.machine_combo.currentIndexChanged.connect(self._on_machine_changed)
+        config_layout.addRow("Machine:", self.machine_combo)
+
+        self.sad_spinbox = QSpinBox()
+        self.sad_spinbox.setRange(500, 2000)
+        self.sad_spinbox.setValue(1000)
+        self.sad_spinbox.setSuffix(" mm")
+        self.sad_spinbox.setEnabled(False)
+        config_layout.addRow("SAD:", self.sad_spinbox)
+
+        # Field size controls
+        field_size_row = QHBoxLayout()
+        self.field_width_spinbox = QDoubleSpinBox()
+        self.field_width_spinbox.setRange(5, 200)
+        self.field_width_spinbox.setDecimals(1)
+        self.field_width_spinbox.setSuffix(" mm")
+        self.field_width_spinbox.setValue(self.settings['field_width_mm'])
+        self.field_width_spinbox.valueChanged.connect(self._on_field_size_changed)
+        field_size_row.addWidget(self.field_width_spinbox)
+        field_size_row.addWidget(QLabel("x"))
+        self.field_height_spinbox = QDoubleSpinBox()
+        self.field_height_spinbox.setRange(5, 200)
+        self.field_height_spinbox.setDecimals(1)
+        self.field_height_spinbox.setSuffix(" mm")
+        self.field_height_spinbox.setValue(self.settings['field_height_mm'])
+        self.field_height_spinbox.valueChanged.connect(self._on_field_size_changed)
+        field_size_row.addWidget(self.field_height_spinbox)
+        config_layout.addRow("Field Size (W x H):", field_size_row)
+
+        right_layout.addWidget(config_group)
+
+        # Load button
+        btn_layout = QHBoxLayout()
+        self.load_btn = QPushButton("Load DICOM Folder")
+        self.load_btn.clicked.connect(self._load_folder)
+        btn_layout.addWidget(self.load_btn)
+        right_layout.addLayout(btn_layout)
+
+        # Summary group
+        summary_group = QGroupBox("Summary (Raw Offsets)")
+        summary_layout = QVBoxLayout(summary_group)
+        self.summary_labels = {}
+        for key in ["Images Analyzed", "Mean Offset (2D)", "Max Offset (2D)"]:
+            lbl = QLabel(f"{key}: --")
+            summary_layout.addWidget(lbl)
+            self.summary_labels[key] = lbl
+        right_layout.addWidget(summary_group)
+
+        # BB Correction group
+        bb_group = QGroupBox("BB Position Correction (IEC 61217)")
+        bb_layout = QVBoxLayout(bb_group)
+
+        self.calc_bb_btn = QPushButton("Calculate BB Correction")
+        self.calc_bb_btn.clicked.connect(self._calculate_bb_correction)
+        self.calc_bb_btn.setEnabled(False)
+        bb_layout.addWidget(self.calc_bb_btn)
+
+        self.bb_labels = {}
+        for key in ["BB X (Lateral)", "BB Y (Longitudinal)", "BB Z (Vertical)",
+                    "BB 3D Magnitude", "Mean Residual", "Isocenter Walk"]:
+            lbl = QLabel(f"{key}: --")
+            bb_layout.addWidget(lbl)
+            self.bb_labels[key] = lbl
+        right_layout.addWidget(bb_group)
+
+        # Results table
+        results_group = QGroupBox("Individual Results")
+        results_layout = QVBoxLayout(results_group)
+
+        self.results_table = QTableWidget()
+        self.results_table.setColumnCount(10)
+        self.results_table.setHorizontalHeaderLabels([
+            "Use", "Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)",
+            "Corr u", "Corr v", "Corr 2D"
+        ])
+        self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
+        self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
+        self.results_table.setColumnWidth(0, 36)
+        self.results_table.setSelectionBehavior(QTableWidget.SelectRows)
+        self.results_table.setSelectionMode(QTableWidget.SingleSelection)
+        self.results_table.itemSelectionChanged.connect(self._on_selection_changed)
+        self.results_table.cellDoubleClicked.connect(self._on_cell_double_clicked)
+        self.results_table.itemChanged.connect(self._on_table_item_changed)
+        results_layout.addWidget(self.results_table)
+
+        # Edit and recalculate buttons
+        edit_btn_layout = QHBoxLayout()
+        self.edit_angles_btn = QPushButton("Edit Angles")
+        self.edit_angles_btn.clicked.connect(self._edit_selected_angles)
+        self.edit_angles_btn.setEnabled(False)
+        edit_btn_layout.addWidget(self.edit_angles_btn)
+
+        self.recalc_btn = QPushButton("Recalculate")
+        self.recalc_btn.clicked.connect(self._recalculate_selected)
+        self.recalc_btn.setEnabled(False)
+        edit_btn_layout.addWidget(self.recalc_btn)
+        results_layout.addLayout(edit_btn_layout)
+
+        right_layout.addWidget(results_group)
+
+        # Status label
+        self.status_label = QLabel("")
+        self.status_label.setAlignment(Qt.AlignCenter)
+        self.status_label.setStyleSheet("font-size: 14pt; font-weight: bold; padding: 10px;")
+        right_layout.addWidget(self.status_label)
+
+        # Add panels to splitter
+        splitter = QSplitter(Qt.Horizontal)
+        splitter.addWidget(left_panel)
+        splitter.addWidget(right_panel)
+        splitter.setSizes([600, 400])
+        layout.addWidget(splitter)
+
+    def _on_machine_changed(self, index):
+        sad = self.machine_combo.currentData()
+        if sad == 0:
+            self.sad_spinbox.setEnabled(True)
+        else:
+            self.sad_spinbox.setEnabled(False)
+            self.sad_spinbox.setValue(sad)
+
+    def _on_field_size_changed(self):
+        """Update settings and refresh display when field size spinboxes change."""
+        self.settings['field_width_mm'] = self.field_width_spinbox.value()
+        self.settings['field_height_mm'] = self.field_height_spinbox.value()
+        self._save_settings()
+        # Refresh the currently displayed image
+        if self.current_results:
+            row = self.results_table.currentRow()
+            if row < 0:
+                row = 0
+            if row < len(self.current_results):
+                self.canvas.display_result(
+                    self.current_results[row],
+                    self.settings['field_width_mm'],
+                    self.settings['field_height_mm'],
+                )
+
+    def _get_sad(self) -> float:
+        sad = self.machine_combo.currentData()
+        if sad == 0:
+            return float(self.sad_spinbox.value())
+        return float(sad)
+
+    def _load_folder(self):
+        start_dir = self.settings.get('last_folder') or str(Path.home())
+        folder = QFileDialog.getExistingDirectory(self, "Select DICOM Folder", start_dir)
+        if not folder:
+            return
+        self.settings['last_folder'] = folder
+        self._save_settings()
+        self._analyze_folder(Path(folder))
+
+    def _analyze_folder(self, folder_path: Path):
+        """Analyze a folder using current settings."""
+        # Create analyzer with current settings
+        self.analyzer = WLAnalyzer(
+            sad_mm=self.settings['sad_mm'],
+            field_width_mm=self.settings['field_width_mm'],
+            field_height_mm=self.settings['field_height_mm'],
+            pixel_spacing_override=self.settings['pixel_spacing_override'],
+            field_threshold=self.settings['field_threshold'],
+            bb_search_radius_mm=self.settings['bb_search_radius_mm'],
+        )
+
+        progress = QProgressDialog("Analyzing images...", "Cancel", 0, 100, self)
+        progress.setWindowModality(Qt.WindowModal)
+        progress.setMinimumDuration(0)
+
+        def progress_callback(current, total, name):
+            progress.setValue(int(current / total * 100))
+            progress.setLabelText(f"Analyzing: {name}")
+            QApplication.processEvents()
+
+        self.current_results = self.analyzer.analyze_folder(folder_path, progress_callback)
+        progress.close()
+
+        if not self.current_results:
+            QMessageBox.warning(self, "No Results", "No valid DICOM images found.")
+            return
+
+        self._update_display()
+
+    def _update_display(self):
+        # Reset exclusions when loading fresh data
+        self.excluded_indices.clear()
+
+        # Block signals while populating to avoid spurious itemChanged callbacks
+        self.results_table.blockSignals(True)
+        self.results_table.setRowCount(len(self.current_results))
+        for i, result in enumerate(self.current_results):
+            # Col 0: checkbox
+            chk = QTableWidgetItem()
+            chk.setFlags(Qt.ItemIsUserCheckable | Qt.ItemIsEnabled)
+            chk.setCheckState(Qt.Checked)
+            self.results_table.setItem(i, 0, chk)
+
+            self.results_table.setItem(i, 1, QTableWidgetItem(f"{result.gantry_angle:.0f}"))
+            self.results_table.setItem(i, 2, QTableWidgetItem(f"{result.collimator_angle:.0f}"))
+            self.results_table.setItem(i, 3, QTableWidgetItem(f"{result.table_angle:.0f}"))
+            self.results_table.setItem(i, 4, QTableWidgetItem(f"{result.offset_u:.2f}"))
+            self.results_table.setItem(i, 5, QTableWidgetItem(f"{result.offset_v:.2f}"))
+            self.results_table.setItem(i, 6, QTableWidgetItem(f"{result.offset_2d:.2f}"))
+
+            # Empty corrected columns (filled after BB correction)
+            self.results_table.setItem(i, 7, QTableWidgetItem("--"))
+            self.results_table.setItem(i, 8, QTableWidgetItem("--"))
+            self.results_table.setItem(i, 9, QTableWidgetItem("--"))
+        self.results_table.blockSignals(False)
+
+        self._update_summary_and_status()
+
+        # Enable edit buttons
+        self.edit_angles_btn.setEnabled(True)
+        self.recalc_btn.setEnabled(True)
+        self.calc_bb_btn.setEnabled(True)
+        self.export_pdf_action.setEnabled(True)
+
+        # Reset BB correction display
+        self.correction_result = None
+        for key in self.bb_labels:
+            self.bb_labels[key].setText(f"{key}: --")
+
+        if self.current_results:
+            self.results_table.selectRow(0)
+
+    def _on_table_item_changed(self, item):
+        """Handle checkbox toggle in the Use column."""
+        if item.column() != 0:
+            return
+        row = item.row()
+        if row < 0 or row >= len(self.current_results):
+            return
+
+        checked = item.checkState() == Qt.Checked
+        if checked:
+            self.excluded_indices.discard(row)
+        else:
+            self.excluded_indices.add(row)
+
+        # Grey out the row to make exclusion visible
+        grey = Qt.gray if not checked else None
+        for col in range(1, self.results_table.columnCount()):
+            cell = self.results_table.item(row, col)
+            if cell:
+                if grey:
+                    cell.setForeground(Qt.gray)
+                else:
+                    cell.setForeground(self.results_table.palette().text())
+
+        self._update_summary_and_status()
+
+    def _on_selection_changed(self):
+        row = self.results_table.currentRow()
+        if 0 <= row < len(self.current_results):
+            self.canvas.display_result(self.current_results[row], self.settings['field_width_mm'], self.settings['field_height_mm'])
+
+    def _on_cell_double_clicked(self, row, col):
+        """Double-click on a row to edit angles."""
+        if col != 0 and 0 <= row < len(self.current_results):
+            self._edit_angles_for_row(row)
+
+    def _edit_selected_angles(self):
+        """Edit angles for currently selected row."""
+        row = self.results_table.currentRow()
+        if 0 <= row < len(self.current_results):
+            self._edit_angles_for_row(row)
+
+    def _edit_angles_for_row(self, row: int):
+        """Show dialog to edit angles for a specific row."""
+        result = self.current_results[row]
+        dialog = AngleEditDialog(result, self)
+        if dialog.exec() == QDialog.Accepted:
+            gantry, coll, table = dialog.get_angles()
+            result.gantry_angle = gantry
+            result.collimator_angle = coll
+            result.table_angle = table
+
+            # Update table display (col 0 = checkbox, angles start at col 1)
+            self.results_table.item(row, 1).setText(f"{gantry:.0f}")
+            self.results_table.item(row, 2).setText(f"{coll:.0f}")
+            self.results_table.item(row, 3).setText(f"{table:.0f}")
+
+            # Update image display
+            self.canvas.display_result(result, self.settings['field_width_mm'], self.settings['field_height_mm'])
+
+    def _recalculate_selected(self):
+        """Recalculate the selected result with updated collimator angle."""
+        row = self.results_table.currentRow()
+        if 0 <= row < len(self.current_results):
+            result = self.current_results[row]
+
+            # Re-find field center with new collimator angle
+            field = self.analyzer.find_field_center(
+                result.image_array, result.pixel_spacing, result.collimator_angle)
+            bb_center = self.analyzer.find_bb_center(
+                result.image_array, field, result.pixel_spacing)
+
+            # Update result
+            result.field_center = (field['center_row'], field['center_col'])
+            result.bb_center = bb_center
+            result.field_corners = field.get('corners', [])
+
+            offset_row = (bb_center[0] - field['center_row']) * result.pixel_spacing
+            offset_col = (bb_center[1] - field['center_col']) * result.pixel_spacing
+            result.offset_u = offset_col
+            result.offset_v = offset_row
+            result.offset_2d = np.sqrt(result.offset_u**2 + result.offset_v**2)
+
+            # Update display (col 0 = checkbox, offsets start at col 4)
+            self.results_table.item(row, 4).setText(f"{result.offset_u:.2f}")
+            self.results_table.item(row, 5).setText(f"{result.offset_v:.2f}")
+            self.results_table.item(row, 6).setText(f"{result.offset_2d:.2f}")
+
+            self._update_summary_and_status()
+
+            # Update image
+            self.canvas.display_result(result, self.settings['field_width_mm'], self.settings['field_height_mm'])
+
+    def _calculate_bb_correction(self):
+        """Calculate BB position using least squares optimization."""
+        if not self.current_results:
+            return
+
+        # Use only active (non-excluded) results
+        active_indices = [i for i in range(len(self.current_results))
+                          if i not in self.excluded_indices]
+        active = [self.current_results[i] for i in active_indices]
+
+        if not active:
+            QMessageBox.warning(self, "No Data", "All images are excluded.")
+            return
+
+        measurements = [
+            WLMeasurement(
+                gantry_deg=r.gantry_angle,
+                collimator_deg=r.collimator_angle,
+                couch_deg=r.table_angle,
+                du=r.offset_u,
+                dv=r.offset_v,
+            )
+            for r in active
+        ]
+
+        try:
+            self.correction_result = find_bb_position(measurements)
+
+            # Update BB labels
+            self.bb_labels["BB X (Lateral)"].setText(
+                f"BB X (Lateral): {self.correction_result.bb_x:.3f} mm")
+            self.bb_labels["BB Y (Longitudinal)"].setText(
+                f"BB Y (Longitudinal): {self.correction_result.bb_y:.3f} mm")
+            self.bb_labels["BB Z (Vertical)"].setText(
+                f"BB Z (Vertical): {self.correction_result.bb_z:.3f} mm")
+            self.bb_labels["BB 3D Magnitude"].setText(
+                f"BB 3D Magnitude: {self.correction_result.bb_3d:.3f} mm")
+            self.bb_labels["Mean Residual"].setText(
+                f"Mean Residual: {self.correction_result.mean_residual_2d:.3f} mm")
+            self.bb_labels["Isocenter Walk"].setText(
+                f"Isocenter Walk: {self.correction_result.max_residual_2d:.3f} mm")
+
+            # Clear all corrected columns first
+            for i in range(len(self.current_results)):
+                for col in range(7, 10):
+                    item = self.results_table.item(i, col)
+                    if item:
+                        item.setText("--")
+                        item.setBackground(self.results_table.palette().base())
+
+            # Fill in corrected values for active rows only
+            for j, table_row in enumerate(active_indices):
+                res_u = self.correction_result.residuals_u[j]
+                res_v = self.correction_result.residuals_v[j]
+                res_2d = self.correction_result.residuals_2d[j]
+
+                self.results_table.item(table_row, 7).setText(f"{res_u:.2f}")
+                self.results_table.item(table_row, 8).setText(f"{res_v:.2f}")
+                self.results_table.item(table_row, 9).setText(f"{res_2d:.2f}")
+
+                # Color code corrected columns based on residual
+                if res_2d > 1.0:
+                    for col in range(7, 10):
+                        self.results_table.item(table_row, col).setBackground(Qt.red)
+                elif res_2d > 0.5:
+                    for col in range(7, 10):
+                        self.results_table.item(table_row, col).setBackground(Qt.yellow)
+                else:
+                    for col in range(7, 10):
+                        self.results_table.item(table_row, col).setBackground(Qt.green)
+
+            # Update status based on corrected isocenter radius
+            iso_radius = self.correction_result.max_residual_2d
+            if iso_radius <= 1.0:
+                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
+                self.status_label.setStyleSheet(
+                    "font-size: 14pt; font-weight: bold; padding: 10px; "
+                    "background-color: #90EE90; color: #006400;")
+            else:
+                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
+                self.status_label.setStyleSheet(
+                    "font-size: 14pt; font-weight: bold; padding: 10px; "
+                    "background-color: #FFB6C1; color: #8B0000;")
+
+        except Exception as e:
+            QMessageBox.warning(self, "Calculation Error", f"Failed to calculate BB position: {e}")
+
+    def _export_pdf_report(self):
+        """Export analysis results to a PDF report."""
+        if not self.current_results:
+            QMessageBox.warning(self, "No Data", "No analysis results to export.")
+            return
+
+        if not REPORTLAB_AVAILABLE:
+            QMessageBox.warning(
+                self, "Missing Dependency",
+                "PDF export requires the reportlab library.\n\n"
+                "Install it with: pip install reportlab"
+            )
+            return
+
+        # Ask for physicist name and machine name
+        physicist_dialog = QDialog(self)
+        physicist_dialog.setWindowTitle("Report Sign-off")
+        physicist_dialog.setMinimumWidth(420)
+        dlg_layout = QFormLayout(physicist_dialog)
+        physicist_edit = QLineEdit(self.settings.get('last_physicist', 'Howard W Salmon, PhD, AUD, DABR, RSO'))
+        dlg_layout.addRow("Physicist:", physicist_edit)
+        machine_edit = QLineEdit(self.settings.get('last_machine', ''))
+        machine_edit.setPlaceholderText("e.g. Elekta Versa HD #1")
+        dlg_layout.addRow("Machine:", machine_edit)
+        dlg_btns = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
+        dlg_btns.accepted.connect(physicist_dialog.accept)
+        dlg_btns.rejected.connect(physicist_dialog.reject)
+        dlg_layout.addRow(dlg_btns)
+        if physicist_dialog.exec() != QDialog.Accepted:
+            return
+        physicist_name = physicist_edit.text().strip() or "Howard W Salmon, PhD, AUD, DABR, RSO"
+        machine_name = machine_edit.text().strip()
+        self.settings['last_physicist'] = physicist_name
+        self.settings['last_machine'] = machine_name
+        self._save_settings()
+
+        # Get save file name
+        default_name = f"WL_Report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
+        start_dir = self.settings.get('last_folder') or str(Path.home())
+        file_path, _ = QFileDialog.getSaveFileName(
+            self, "Save PDF Report",
+            str(Path(start_dir) / default_name),
+            "PDF Files (*.pdf)"
+        )
+        if not file_path:
+            return
+
+        try:
+            self._generate_pdf_report(file_path, physicist_name, machine_name)
+            QMessageBox.information(
+                self, "Export Complete",
+                f"PDF report saved to:\n{file_path}"
+            )
+        except Exception as e:
+            QMessageBox.warning(self, "Export Error", f"Failed to export PDF: {e}")
+
+    def _generate_pdf_report(self, file_path: str, physicist_name: str = "Howard W Salmon, PhD, AUD, DABR, RSO",
+                             machine_name: str = ""):
+        """Generate the PDF report document."""
+        doc = SimpleDocTemplate(
+            file_path,
+            pagesize=letter,
+            rightMargin=0.5*inch,
+            leftMargin=0.5*inch,
+            topMargin=0.5*inch,
+            bottomMargin=0.5*inch
+        )
+
+        styles = getSampleStyleSheet()
+        title_style = ParagraphStyle(
+            'CustomTitle',
+            parent=styles['Heading1'],
+            fontSize=16,
+            spaceAfter=4,
+            alignment=1
+        )
+        heading_style = ParagraphStyle(
+            'CustomHeading',
+            parent=styles['Heading2'],
+            fontSize=11,
+            spaceBefore=8,
+            spaceAfter=4
+        )
+        normal_style = ParagraphStyle(
+            'Normal2', parent=styles['Normal'], fontSize=9, leading=13
+        )
+        small_style = ParagraphStyle(
+            'Small',
+            parent=styles['Normal'],
+            fontSize=7.5,
+            leading=10,
+            textColor=colors.HexColor('#444444')
+        )
+        italic_style = ParagraphStyle(
+            'Italic',
+            parent=styles['Normal'],
+            fontSize=9,
+            leading=11,
+            fontName='Helvetica-Oblique'
+        )
+
+        elements = []
+        active_results = self._active_results()
+        active_offsets = [r.offset_2d for r in active_results]
+        report_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        n_active = len(active_results)
+
+        # ── Title ────────────────────────────────────────────────────────────
+        elements.append(Paragraph("Winston-Lutz Analysis Report", title_style))
+        elements.append(Paragraph("Radiation Isocenter Verification — AAPM TG-142", italic_style))
+        elements.append(Spacer(1, 5))
+
+        # Report metadata
+        meta_data = [
+            ["Date:", report_time, "Physicist:", physicist_name],
+            ["Machine:", machine_name or "—", "Images Used:", str(n_active)],
+        ]
+        meta_table = Table(meta_data, colWidths=[1*inch, 2.8*inch, 1*inch, 2.7*inch])
+        meta_table.setStyle(TableStyle([
+            ('FONTNAME', (0, 0), (0, -1), 'Helvetica-Bold'),
+            ('FONTNAME', (2, 0), (2, -1), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 9),
+            ('VALIGN', (0, 0), (-1, -1), 'TOP'),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+            ('LINEBELOW', (0, -1), (-1, -1), 0.5, colors.grey),
+        ]))
+        elements.append(meta_table)
+        elements.append(Spacer(1, 6))
+
+        # ── Method Description ───────────────────────────────────────────────
+        elements.append(Paragraph("Method", heading_style))
+        method_text = (
+            "The Winston-Lutz test verifies coincidence of the radiation field isocenter with the "
+            "mechanical isocenter (ball-bearing phantom). DICOM RTIMAGE portal images were acquired "
+            "at multiple gantry, collimator, and couch angles. For each image the radiation field "
+            "center was located by edge detection and the BB center by peak signal intensity. "
+            "The 2D offset (u: cross-plane, v: in-plane) was computed at isocenter. A 3D BB "
+            "position was then estimated by least-squares optimization (IEC 61217) to separate "
+            "a static BB displacement from true isocenter walk (residual after BB correction). "
+            "Pass criterion: isocenter walk ≤ 1.0 mm (AAPM TG-142)."
+        )
+        elements.append(Paragraph(method_text, normal_style))
+        elements.append(Spacer(1, 4))
+
+        ref_text = (
+            "<b>References:</b> (1) Ezzell et al., <i>AAPM TG-142</i>, Med. Phys. 36(9):4197, 2009. "
+            "(2) Winston &amp; Lutz, <i>Int. J. Radiat. Oncol. Biol. Phys.</i> 14(2):373, 1988. "
+            "(3) Winkler et al., <i>Strahlenther. Onkol.</i> 179(5):316, 2003. "
+            "(4) Du et al., <i>J. Appl. Clin. Med. Phys.</i> 11(4):3420, 2010."
+        )
+        elements.append(Paragraph(ref_text, small_style))
+        elements.append(Spacer(1, 6))
+
+        # ── Analysis Settings ────────────────────────────────────────────────
+        elements.append(Paragraph("Analysis Settings", heading_style))
+        settings_data = [
+            ["Parameter", "Value"],
+            ["Field Size", f"{self.settings['field_width_mm']:.1f} \u00d7 {self.settings['field_height_mm']:.1f} mm"],
+            ["SAD", f"{self.settings['sad_mm']} mm"],
+            ["BB Search Radius", f"{self.settings['bb_search_radius_mm']:.1f} mm"],
+            ["Pixel Spacing", f"{self.settings['pixel_spacing_override']:.3f} mm/px (override)"
+             if self.settings['pixel_spacing_override']
+             else f"{active_results[0].pixel_spacing:.3f} mm/px (from DICOM)"],
+        ]
+        settings_table = Table(settings_data, colWidths=[2.5*inch, 2*inch])
+        settings_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+            ('BACKGROUND', (0, 1), (-1, -1), colors.HexColor('#F5F5F5')),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+        ]))
+        elements.append(settings_table)
+        elements.append(Spacer(1, 6))
+
+        # ── BB Correction Results ─────────────────────────────────────────────
+        if self.correction_result:
+            elements.append(Paragraph("BB Position Correction (IEC 61217)", heading_style))
+            iso_radius = self.correction_result.max_residual_2d
+            iso_color = colors.HexColor('#C8F0C8') if iso_radius <= 1.0 else colors.HexColor('#F0C8C8')
+            bb_data = [
+                ["Metric", "Value"],
+                ["BB X — Lateral (IEC)", f"{self.correction_result.bb_x:.3f} mm"],
+                ["BB Y — Longitudinal (IEC)", f"{self.correction_result.bb_y:.3f} mm"],
+                ["BB Z — Vertical (IEC)", f"{self.correction_result.bb_z:.3f} mm"],
+                ["BB 3D Displacement", f"{self.correction_result.bb_3d:.3f} mm"],
+                ["Mean Residual (Corrected)", f"{self.correction_result.mean_residual_2d:.3f} mm"],
+                ["Isocenter Walk (Max Residual)", f"{self.correction_result.max_residual_2d:.3f} mm"],
+            ]
+            bb_table = Table(bb_data, colWidths=[2.8*inch, 2*inch])
+            bb_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 8),
+                ('TOPPADDING', (0, 0), (-1, -1), 3),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+                ('BACKGROUND', (0, 1), (-1, -2), colors.HexColor('#F5F5F5')),
+                ('BACKGROUND', (0, -1), (-1, -1), iso_color),
+                ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ]))
+            elements.append(bb_table)
+            elements.append(Spacer(1, 6))
+
+        # Page break — individual results table and images go on page 2
+        elements.append(PageBreak())
+
+        # Individual results table — active images only
+        elements.append(Paragraph("Individual Image Results", heading_style))
+
+        if self.correction_result:
+            results_header = ["G", "C", "T", "u (mm)", "v (mm)", "2D (mm)",
+                               "Corr u", "Corr v", "Corr 2D"]
+            col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.7*inch, 0.7*inch, 0.7*inch,
+                          0.7*inch, 0.7*inch, 0.7*inch]
+        else:
+            results_header = ["Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)"]
+            col_widths = [0.8*inch, 0.8*inch, 0.8*inch, 1*inch, 1*inch, 1*inch]
+
+        results_data = [results_header]
+        row_colors = []
+
+        for j, result in enumerate(active_results):
+            row = [
+                f"{result.gantry_angle:.0f}",
+                f"{result.collimator_angle:.0f}",
+                f"{result.table_angle:.0f}",
+                f"{result.offset_u:.2f}",
+                f"{result.offset_v:.2f}",
+                f"{result.offset_2d:.2f}",
+            ]
+
+            if self.correction_result:
+                res_2d = self.correction_result.residuals_2d[j]
+                row.extend([
+                    f"{self.correction_result.residuals_u[j]:.2f}",
+                    f"{self.correction_result.residuals_v[j]:.2f}",
+                    f"{res_2d:.2f}",
+                ])
+                if res_2d > 1.0:
+                    row_colors.append(colors.lightcoral)
+                elif res_2d > 0.5:
+                    row_colors.append(colors.lightyellow)
+                else:
+                    row_colors.append(colors.lightgreen)
+            else:
+                row_colors.append(None)
+
+            results_data.append(row)
+
+        results_table = Table(results_data, colWidths=col_widths)
+
+        table_style = [
+            ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
+            ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+            ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+            ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+            ('FONTSIZE', (0, 0), (-1, -1), 8),
+            ('TOPPADDING', (0, 0), (-1, -1), 3),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+            ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('ROWBACKGROUNDS', (0, 1), (-1, -1),
+             [colors.HexColor('#FFFFFF'), colors.HexColor('#F0F0F0')]),
+        ]
+
+        if self.correction_result:
+            for j, row_color in enumerate(row_colors):
+                if row_color:
+                    table_style.append(('BACKGROUND', (6, j+1), (8, j+1), row_color))
+        else:
+            for j, row_color in enumerate(row_colors):
+                if row_color:
+                    table_style.append(('BACKGROUND', (5, j+1), (5, j+1), row_color))
+
+        results_table.setStyle(TableStyle(table_style))
+        elements.append(results_table)
+        elements.append(Spacer(1, 8))
+
+        # ── Pass / Fail verdict ───────────────────────────────────────────────
+        if self.correction_result:
+            iso_radius = self.correction_result.max_residual_2d
+            verdict_metric = f"Isocenter Walk (BB Corrected): {iso_radius:.2f} mm"
+        else:
+            iso_radius = float(np.max(active_offsets))
+            verdict_metric = f"Max 2D Offset: {iso_radius:.2f} mm"
+
+        verdict_color = colors.HexColor('#1a7a1a') if iso_radius <= 1.0 else colors.HexColor('#a00000')
+        verdict_bg = colors.HexColor('#C8F0C8') if iso_radius <= 1.0 else colors.HexColor('#F0C8C8')
+        verdict_word = "PASS" if iso_radius <= 1.0 else "FAIL"
+        verdict_style = ParagraphStyle(
+            'Verdict', parent=styles['Normal'],
+            fontSize=14, fontName='Helvetica-Bold',
+            textColor=verdict_color, alignment=1
+        )
+        verdict_table = Table(
+            [[Paragraph(f"{verdict_word} — {verdict_metric}", verdict_style)]],
+            colWidths=[7.5*inch]
+        )
+        verdict_table.setStyle(TableStyle([
+            ('BACKGROUND', (0, 0), (-1, -1), verdict_bg),
+            ('BOX', (0, 0), (-1, -1), 1, verdict_color),
+            ('TOPPADDING', (0, 0), (-1, -1), 6),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 6),
+        ]))
+        elements.append(verdict_table)
+        elements.append(Spacer(1, 6))
+
+        # ── Image Visualization — images flow across pages as needed ──────────
+        elements.append(PageBreak())
+        elements.append(Paragraph("Image Analysis Visualization", heading_style))
+        corr_note = " * = BB-corrected residual." if self.correction_result else ""
+        elements.append(Paragraph(
+            "Green cross = radiation field center | Red cross = BB center. "
+            f"Images zoomed to field size with 20% margin.{corr_note}",
+            small_style))
+        elements.append(Spacer(1, 4))
+
+        n_images = len(active_results)
+        n_cols = min(4, n_images)
+        # Render all images in one figure; rows flow naturally across pages
+        n_rows = (n_images + n_cols - 1) // n_cols
+        row_h = 2.0  # inches per row
+
+        fig = Figure(figsize=(7.5, row_h * n_rows), dpi=100)
+
+        for i, result in enumerate(active_results):
+            ax = fig.add_subplot(n_rows, n_cols, i + 1)
+            ax.imshow(result.image_array, cmap='gray')
+            ax.plot(result.field_center[1], result.field_center[0],
+                    'g+', markersize=8, markeredgewidth=1.5)
+            ax.plot(result.bb_center[1], result.bb_center[0],
+                    'r+', markersize=8, markeredgewidth=1.5)
+            field_half_w_px = self.settings['field_width_mm'] / result.pixel_spacing / 2 * 1.2
+            field_half_h_px = self.settings['field_height_mm'] / result.pixel_spacing / 2 * 1.2
+            fc_row, fc_col = result.field_center
+            ax.set_xlim(fc_col - field_half_w_px, fc_col + field_half_w_px)
+            ax.set_ylim(fc_row + field_half_h_px, fc_row - field_half_h_px)
+            if self.correction_result:
+                disp = self.correction_result.residuals_2d[i]
+                disp_label = f"{disp:.2f} mm*"
+            else:
+                disp_label = f"{result.offset_2d:.2f} mm"
+            offset_label = (f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} "
+                            f"T{result.table_angle:.0f}\n{disp_label}")
+            ax.set_title(offset_label, fontsize=6.5)
+            ax.axis('off')
+
+        fig.tight_layout(pad=0.4)
+        buf = BytesIO()
+        fig.savefig(buf, format='png', bbox_inches='tight', dpi=150)
+        buf.seek(0)
+        plt.close(fig)
+
+        elements.append(Image(buf, width=7.5*inch, height=row_h * n_rows * inch))
+        elements.append(Spacer(1, 10))
+
+        # ── Electronic Signature ──────────────────────────────────────────────
+        sig_style = ParagraphStyle(
+            'Sig', parent=styles['Normal'], fontSize=9, leading=14
+        )
+        sig_line = Table(
+            [[Paragraph(
+                f"Electronically reviewed and approved by: <b>{physicist_name}</b><br/>"
+                f"Date/Time: {report_time}<br/>"
+                "This report was generated by the Winston-Lutz Analysis Suite and reviewed "
+                "by the physicist named above in accordance with institutional QA procedures.",
+                sig_style
+            )]],
+            colWidths=[7.5*inch]
+        )
+        sig_line.setStyle(TableStyle([
+            ('BOX', (0, 0), (-1, -1), 0.5, colors.grey),
+            ('BACKGROUND', (0, 0), (-1, -1), colors.HexColor('#F8F8F8')),
+            ('TOPPADDING', (0, 0), (-1, -1), 8),
+            ('BOTTOMPADDING', (0, 0), (-1, -1), 8),
+            ('LEFTPADDING', (0, 0), (-1, -1), 10),
+        ]))
+        elements.append(sig_line)
+
+        # Build PDF
+        doc.build(elements)
+
+
+def main():
+    app = QApplication(sys.argv)
+    window = WLAnalyzerWindow()
+    window.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

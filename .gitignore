@@ -1,0 +1,40 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Config / state
+.wl_analyzer_config.json
+
+# Debug / scratch images
+debug_*.png
+kv_debug_*.png
+kv_angle_test.png
+kv_detected_region.png
+kv_detection_debug.png
+kv_detection_v2.png
+kv_detection_v3.png
+kv_edge_overlay.png
+kv_final_detection.png
+kv_focused_detection.png
+kv_forced_center.png
+kv_intensity_detection.png
+kv_optimized_fit.png
+kv_phantom_measure.png
+kv_qa_final_result.png
+kv_qa_result.png
+kv_qa_test_final.png
+kv_roi_calibrated.png
+kv_roi_positions.png
+kv_roi_positions_v2.png
+kv_rotated_rois.png
+kv_variance_detection.png
+phantom_preview.png
+wl_image.png
+
+# Reports and data
+*.pdf
+*.zip
+V*/
+Versa*/
+1.2.840*/
