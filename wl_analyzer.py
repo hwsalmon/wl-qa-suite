@@ -15,6 +15,7 @@ from typing import Optional
 from datetime import datetime
 import numpy as np
 from scipy import ndimage
+from scipy.optimize import curve_fit
 import pydicom
 from pydicom.uid import ImplicitVRLittleEndian
 from io import BytesIO
@@ -67,6 +68,8 @@ class WLResult:
     image_array: np.ndarray
     # Field corners for rotated rectangle display [(row, col), ...]
     field_corners: list = field(default_factory=list)
+    # Temporal drift-corrected u offset (set by DriftCorrectionManager)
+    drift_corrected_u: Optional[float] = None
 
 
 class WLAnalyzer:
@@ -102,94 +105,172 @@ class WLAnalyzer:
             ds.file_meta.TransferSyntaxUID = ImplicitVRLittleEndian
         return ds, ds.pixel_array
 
+    @staticmethod
+    def _fit_sigmoid_edge(profile: np.ndarray) -> float:
+        """
+        Fit a sigmoid to a 1D edge profile and return the sub-pixel edge
+        position (inflection point). Auto-detects rising vs falling edge.
+        Falls back to 50% threshold crossing if the fit fails.
+        """
+        n = len(profile)
+        x = np.arange(n, dtype=float)
+        lo = float(np.percentile(profile, 10))
+        hi = float(np.percentile(profile, 90))
+        amp = hi - lo
+        if amp < 500:
+            return n / 2.0
+        is_rising = float(profile[-1]) > float(profile[0])
+        A_init = amp if is_rising else -amp
+        k_init = 0.4 if is_rising else -0.4
+        B_init = lo if is_rising else hi
+        try:
+            popt, _ = curve_fit(
+                lambda x, x0, k, A, B: A / (1.0 + np.exp(-k * (x - x0))) + B,
+                x, profile.astype(float),
+                p0=[n / 2.0, k_init, A_init, B_init],
+                bounds=([2, -20, -np.inf, -np.inf], [n - 2, 20, np.inf, np.inf]),
+                maxfev=1000,
+            )
+            pos = float(popt[0])
+            return pos if 2.0 < pos < n - 2.0 else n / 2.0
+        except Exception:
+            thresh = (lo + hi) / 2.0
+            idx = np.where(np.diff(np.sign(profile.astype(float) - thresh)))[0]
+            return float(idx[0]) + 0.5 if len(idx) else n / 2.0
+
     def find_field_center(self, image: np.ndarray, pixel_spacing_iso: float,
                           collimator_angle: float = 0.0) -> dict:
         """
-        Find the center of the radiation field using edge detection.
-        Handles rotated collimator angles.
+        Find the radiation field center using sub-pixel sigmoid edge fitting.
+
+        The image is rotated to align the field with the pixel axes (accounting
+        for collimator angle), then 1D profiles perpendicular to each of the
+        four edges are extracted and fitted with a sigmoid function. The
+        inflection points give sub-pixel edge positions. This is especially
+        important for Elekta Versa HD, where the X-direction edges are defined
+        solely by the MLC and are more susceptible to leaf-position noise.
         """
-        field_mask = image < self.field_threshold
+        img_rows, img_cols = image.shape
+        img_center_row = img_rows / 2.0
+        img_center_col = img_cols / 2.0
+
+        # Rotate image CCW by collimator_angle to align field with pixel axes.
+        # A CW collimator angle tilts the field CW in the image; rotating the
+        # image CCW by the same amount undoes this.
+        rot_img = ndimage.rotate(
+            image, collimator_angle, reshape=False, order=1, mode='nearest'
+        )
+
+        # Rough field boundary from threshold (used to seed sigmoid fits)
+        field_mask = rot_img < self.field_threshold
         field_mask = ndimage.binary_fill_holes(field_mask)
         field_mask = ndimage.binary_opening(field_mask, iterations=2)
-        field_mask = ndimage.binary_closing(field_mask, iterations=2)
 
         if field_mask.sum() == 0:
             return {
-                'center_row': image.shape[0] / 2,
-                'center_col': image.shape[1] / 2,
+                'center_row': img_center_row,
+                'center_col': img_center_col,
                 'corners': [],
             }
 
-        rows, cols = np.where(field_mask)
+        mask_rows, mask_cols = np.where(field_mask)
+        rough_row = float(np.mean(mask_rows))
+        rough_col = float(np.mean(mask_cols))
 
-        # For rotated collimator, rotate coordinates to align with field edges
+        # Expected half-sizes in pixels from configured field size
+        hw = self.field_width_mm / pixel_spacing_iso / 2.0
+        hh = self.field_height_mm / pixel_spacing_iso / 2.0
+        # Half-width of extraction window around each edge
+        edge_half = max(30, int(min(hw, hh) * 0.7))
+        n_profiles = 20
+
+        left_pos, right_pos, top_pos, bottom_pos = [], [], [], []
+
+        row_offsets = np.linspace(-hh * 0.4, hh * 0.4, n_profiles)
+        col_offsets = np.linspace(-hw * 0.4, hw * 0.4, n_profiles)
+
+        for offset in row_offsets:
+            r = int(round(rough_row + offset))
+            if not (0 <= r < img_rows):
+                continue
+            row_profile = rot_img[r, :]
+
+            # Left edge: profile from (rough_col - hw - edge_half) to (rough_col - hw + edge_half)
+            left_est = int(round(rough_col - hw))
+            c1 = max(0, left_est - edge_half)
+            c2 = min(img_cols, left_est + edge_half)
+            if c2 - c1 > 12:
+                pos = self._fit_sigmoid_edge(row_profile[c1:c2])
+                left_pos.append(c1 + pos)
+
+            # Right edge
+            right_est = int(round(rough_col + hw))
+            c1 = max(0, right_est - edge_half)
+            c2 = min(img_cols, right_est + edge_half)
+            if c2 - c1 > 12:
+                pos = self._fit_sigmoid_edge(row_profile[c1:c2])
+                right_pos.append(c1 + pos)
+
+        for offset in col_offsets:
+            c = int(round(rough_col + offset))
+            if not (0 <= c < img_cols):
+                continue
+            col_profile = rot_img[:, c]
+
+            # Top edge
+            top_est = int(round(rough_row - hh))
+            r1 = max(0, top_est - edge_half)
+            r2 = min(img_rows, top_est + edge_half)
+            if r2 - r1 > 12:
+                pos = self._fit_sigmoid_edge(col_profile[r1:r2])
+                top_pos.append(r1 + pos)
+
+            # Bottom edge
+            bottom_est = int(round(rough_row + hh))
+            r1 = max(0, bottom_est - edge_half)
+            r2 = min(img_rows, bottom_est + edge_half)
+            if r2 - r1 > 12:
+                pos = self._fit_sigmoid_edge(col_profile[r1:r2])
+                bottom_pos.append(r1 + pos)
+
+        # Robust median of all fitted edge positions in rotated image space
+        left_edge = float(np.median(left_pos)) if left_pos else rough_col - hw
+        right_edge = float(np.median(right_pos)) if right_pos else rough_col + hw
+        top_edge = float(np.median(top_pos)) if top_pos else rough_row - hh
+        bottom_edge = float(np.median(bottom_pos)) if bottom_pos else rough_row + hh
+
+        # Field center in rotated image space
+        center_col_rot = (left_edge + right_edge) / 2.0
+        center_row_rot = (top_edge + bottom_edge) / 2.0
+
+        # Transform center back to original image coordinates.
+        # ndimage.rotate rotated the image CCW by collimator_angle; the inverse
+        # is a CW rotation (i.e., apply the transpose of the rotation matrix).
         coll_rad = np.radians(collimator_angle)
-        cos_c, sin_c = np.cos(coll_rad), np.sin(coll_rad)
+        cos_c = np.cos(coll_rad)
+        sin_c = np.sin(coll_rad)
+        dr_rot = center_row_rot - img_center_row
+        dc_rot = center_col_rot - img_center_col
+        # Inverse of CCW-by-θ rotation: [cos θ, sin θ; -sin θ, cos θ]
+        dr_orig = dr_rot * cos_c + dc_rot * sin_c
+        dc_orig = -dr_rot * sin_c + dc_rot * cos_c
+        center_row = img_center_row + dr_orig
+        center_col = img_center_col + dc_orig
 
-        # Get centroid as rotation origin
-        centroid_row = np.mean(rows)
-        centroid_col = np.mean(cols)
-
-        # Rotate field points to collimator-aligned coordinates
-        rows_centered = rows - centroid_row
-        cols_centered = cols - centroid_col
-
-        # Rotate by -collimator_angle to align field with axes
-        rows_rot = rows_centered * cos_c + cols_centered * sin_c
-        cols_rot = -rows_centered * sin_c + cols_centered * cos_c
-
-        # Find edges in rotated coordinate system
-        unique_rows_rot = np.unique(np.round(rows_rot, 1))
-        row_range = unique_rows_rot[len(unique_rows_rot)//4 : 3*len(unique_rows_rot)//4]
-
-        left_edges = []
-        right_edges = []
-        for r in row_range:
-            mask = np.abs(rows_rot - r) < 1.0
-            if mask.sum() > 0:
-                col_vals = cols_rot[mask]
-                left_edges.append(col_vals.min())
-                right_edges.append(col_vals.max())
-
-        unique_cols_rot = np.unique(np.round(cols_rot, 1))
-        col_range = unique_cols_rot[len(unique_cols_rot)//4 : 3*len(unique_cols_rot)//4]
-
-        top_edges = []
-        bottom_edges = []
-        for c in col_range:
-            mask = np.abs(cols_rot - c) < 1.0
-            if mask.sum() > 0:
-                row_vals = rows_rot[mask]
-                top_edges.append(row_vals.min())
-                bottom_edges.append(row_vals.max())
-
-        # Median edge positions in rotated coordinates
-        left_edge_rot = np.median(left_edges) if left_edges else 0
-        right_edge_rot = np.median(right_edges) if right_edges else 0
-        top_edge_rot = np.median(top_edges) if top_edges else 0
-        bottom_edge_rot = np.median(bottom_edges) if bottom_edges else 0
-
-        # Center in rotated coordinates
-        center_col_rot = (left_edge_rot + right_edge_rot) / 2
-        center_row_rot = (top_edge_rot + bottom_edge_rot) / 2
-
-        # Rotate center back to image coordinates
-        center_row = center_row_rot * cos_c - center_col_rot * sin_c + centroid_row
-        center_col = center_row_rot * sin_c + center_col_rot * cos_c + centroid_col
-
-        # Store corners for display (in image coordinates)
-        corners_rot = np.array([
-            [top_edge_rot, left_edge_rot],
-            [top_edge_rot, right_edge_rot],
-            [bottom_edge_rot, right_edge_rot],
-            [bottom_edge_rot, left_edge_rot],
-        ])
-
+        # Transform corners back for display overlay
+        corners_rot_coords = [
+            (top_edge, left_edge),
+            (top_edge, right_edge),
+            (bottom_edge, right_edge),
+            (bottom_edge, left_edge),
+        ]
         corners_img = []
-        for r_rot, c_rot in corners_rot:
-            r_img = r_rot * cos_c - c_rot * sin_c + centroid_row
-            c_img = r_rot * sin_c + c_rot * cos_c + centroid_col
-            corners_img.append((r_img, c_img))
+        for r_r, c_r in corners_rot_coords:
+            dr = r_r - img_center_row
+            dc = c_r - img_center_col
+            r_o = img_center_row + dr * cos_c + dc * sin_c
+            c_o = img_center_col + (-dr * sin_c + dc * cos_c)
+            corners_img.append((r_o, c_o))
 
         return {
             'center_row': float(center_row),
@@ -347,6 +428,44 @@ class WLAnalyzer:
         }
 
 
+class DriftCorrectionManager:
+    """
+    Corrects linear temporal drift in the u (cross-plane / MLC-edge) direction.
+
+    On an Elekta Versa HD, the X-direction field edges are defined entirely by
+    the MLC.  Small, non-constant leaf-position shifts during a multi-angle
+    acquisition cause the apparent field centre to drift monotonically over
+    time.  By repeating the reference field (G0 C0 T0) at the start and end of
+    the sequence, the total u-drift can be measured and removed via linear
+    interpolation.
+
+    The correction assumes drift is zero at the first image and grows linearly
+    to (u_final − u_initial) at the last image.  Each intermediate image is
+    corrected proportionally to its sequential position.
+    """
+
+    def __init__(self, u_initial: float, u_final: float):
+        self.u_initial = u_initial
+        self.u_final = u_final
+        self.drift_total = u_final - u_initial  # total drift over the sequence
+
+    def correction_at(self, index: int, total: int) -> float:
+        """Drift to subtract from the raw u reading at sequence position index."""
+        if total <= 1:
+            return 0.0
+        return self.drift_total * index / (total - 1)
+
+    def apply(self, u_raw: float, index: int, total: int) -> float:
+        """Return drift-corrected u offset for image at position index."""
+        return u_raw - self.correction_at(index, total)
+
+    def apply_to_results(self, results: list) -> None:
+        """Set drift_corrected_u on each WLResult in-place."""
+        n = len(results)
+        for i, r in enumerate(results):
+            r.drift_corrected_u = self.apply(r.offset_u, i, n)
+
+
 class AngleEditDialog(QDialog):
     """Dialog for manually editing angles for a result."""
 
@@ -479,7 +598,8 @@ class ImageCanvas(FigureCanvas):
         self.setParent(parent)
 
     def display_result(self, result: WLResult, field_width_mm: float = 40.0,
-                       field_height_mm: float = None):
+                       field_height_mm: float = None,
+                       excursion_radius_mm: float = None):
         """Display an image with analysis overlays, zoomed to radiation field."""
         if field_height_mm is None:
             field_height_mm = field_width_mm
@@ -507,6 +627,16 @@ class ImageCanvas(FigureCanvas):
                                15, fill=False, color='red', linewidth=2)
         self.ax.add_patch(circle_field)
         self.ax.add_patch(circle_bb)
+
+        if excursion_radius_mm is not None and excursion_radius_mm > 0:
+            excursion_radius_px = excursion_radius_mm / result.pixel_spacing
+            excursion_circle = plt.Circle(
+                (result.field_center[1], result.field_center[0]),
+                excursion_radius_px,
+                fill=False, color='orange', linewidth=1.5, linestyle='-',
+                label=f'BB excursion ({excursion_radius_mm:.2f} mm)',
+            )
+            self.ax.add_patch(excursion_circle)
 
         self.ax.set_title(
             f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} T{result.table_angle:.0f}\n"
@@ -681,6 +811,11 @@ class WLAnalyzerWindow(QMainWindow):
         self.canvas = ImageCanvas(self)
         left_layout.addWidget(self.canvas)
 
+        self.excursion_check = QCheckBox("Show BB excursion circle")
+        self.excursion_check.setChecked(False)
+        self.excursion_check.stateChanged.connect(self._refresh_canvas)
+        left_layout.addWidget(self.excursion_check)
+
         # Right panel - Controls and results
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
@@ -758,15 +893,55 @@ class WLAnalyzerWindow(QMainWindow):
             self.bb_labels[key] = lbl
         right_layout.addWidget(bb_group)
 
+        # Temporal drift correction group
+        drift_group = QGroupBox("Temporal Drift Correction (u direction)")
+        drift_layout = QFormLayout(drift_group)
+
+        drift_info = QLabel(
+            "Repeat G0/C0/T0 at start and end of sequence to measure MLC drift."
+        )
+        drift_info.setWordWrap(True)
+        drift_info.setStyleSheet("color: gray; font-size: 9px;")
+        drift_layout.addRow(drift_info)
+
+        self.drift_u_initial_spin = QDoubleSpinBox()
+        self.drift_u_initial_spin.setRange(-10.0, 10.0)
+        self.drift_u_initial_spin.setDecimals(3)
+        self.drift_u_initial_spin.setSuffix(" mm")
+        drift_layout.addRow("u (first ref):", self.drift_u_initial_spin)
+
+        self.drift_u_final_spin = QDoubleSpinBox()
+        self.drift_u_final_spin.setRange(-10.0, 10.0)
+        self.drift_u_final_spin.setDecimals(3)
+        self.drift_u_final_spin.setSuffix(" mm")
+        drift_layout.addRow("u (last ref):", self.drift_u_final_spin)
+
+        drift_btn_row = QHBoxLayout()
+        self.apply_drift_btn = QPushButton("Apply Drift Correction")
+        self.apply_drift_btn.clicked.connect(self._apply_drift_correction)
+        self.apply_drift_btn.setEnabled(False)
+        drift_btn_row.addWidget(self.apply_drift_btn)
+        self.clear_drift_btn = QPushButton("Clear")
+        self.clear_drift_btn.clicked.connect(self._clear_drift_correction)
+        self.clear_drift_btn.setEnabled(False)
+        drift_btn_row.addWidget(self.clear_drift_btn)
+        drift_layout.addRow(drift_btn_row)
+
+        self.drift_status_label = QLabel("")
+        self.drift_status_label.setStyleSheet("color: gray; font-size: 9px;")
+        drift_layout.addRow(self.drift_status_label)
+
+        right_layout.addWidget(drift_group)
+
         # Results table
         results_group = QGroupBox("Individual Results")
         results_layout = QVBoxLayout(results_group)
 
         self.results_table = QTableWidget()
-        self.results_table.setColumnCount(10)
+        self.results_table.setColumnCount(11)
         self.results_table.setHorizontalHeaderLabels([
             "Use", "Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)",
-            "Corr u", "Corr v", "Corr 2D"
+            "Drift u", "Corr u", "Corr v", "Corr 2D"
         ])
         self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
@@ -806,6 +981,33 @@ class WLAnalyzerWindow(QMainWindow):
         splitter.setSizes([600, 400])
         layout.addWidget(splitter)
 
+    def _get_excursion_radius_mm(self) -> Optional[float]:
+        """Return max 2D offset across active results, or None if unavailable."""
+        active = self._active_results()
+        if not active:
+            return None
+        return float(np.max([r.offset_2d for r in active]))
+
+    def _display_current_image(self):
+        """Refresh the canvas for the currently selected row."""
+        row = self.results_table.currentRow()
+        if row < 0:
+            row = 0
+        if not (0 <= row < len(self.current_results)):
+            return
+        excursion = self._get_excursion_radius_mm() if self.excursion_check.isChecked() else None
+        self.canvas.display_result(
+            self.current_results[row],
+            self.settings['field_width_mm'],
+            self.settings['field_height_mm'],
+            excursion_radius_mm=excursion,
+        )
+
+    def _refresh_canvas(self):
+        """Re-render current image when excursion toggle changes."""
+        if self.current_results:
+            self._display_current_image()
+
     def _on_machine_changed(self, index):
         sad = self.machine_combo.currentData()
         if sad == 0:
@@ -819,17 +1021,8 @@ class WLAnalyzerWindow(QMainWindow):
         self.settings['field_width_mm'] = self.field_width_spinbox.value()
         self.settings['field_height_mm'] = self.field_height_spinbox.value()
         self._save_settings()
-        # Refresh the currently displayed image
         if self.current_results:
-            row = self.results_table.currentRow()
-            if row < 0:
-                row = 0
-            if row < len(self.current_results):
-                self.canvas.display_result(
-                    self.current_results[row],
-                    self.settings['field_width_mm'],
-                    self.settings['field_height_mm'],
-                )
+            self._display_current_image()
 
     def _get_sad(self) -> float:
         sad = self.machine_combo.currentData()
@@ -897,19 +1090,29 @@ class WLAnalyzerWindow(QMainWindow):
             self.results_table.setItem(i, 5, QTableWidgetItem(f"{result.offset_v:.2f}"))
             self.results_table.setItem(i, 6, QTableWidgetItem(f"{result.offset_2d:.2f}"))
 
-            # Empty corrected columns (filled after BB correction)
+            # Drift u column (col 7) and BB corrected columns (cols 8-10)
             self.results_table.setItem(i, 7, QTableWidgetItem("--"))
             self.results_table.setItem(i, 8, QTableWidgetItem("--"))
             self.results_table.setItem(i, 9, QTableWidgetItem("--"))
+            self.results_table.setItem(i, 10, QTableWidgetItem("--"))
         self.results_table.blockSignals(False)
 
         self._update_summary_and_status()
 
-        # Enable edit buttons
+        # Enable edit and drift buttons; reset drift state
         self.edit_angles_btn.setEnabled(True)
         self.recalc_btn.setEnabled(True)
         self.calc_bb_btn.setEnabled(True)
         self.export_pdf_action.setEnabled(True)
+        self.apply_drift_btn.setEnabled(True)
+        self.clear_drift_btn.setEnabled(False)
+        self.drift_status_label.setText("")
+
+        # Pre-fill drift spinboxes from the first result's u offset
+        if self.current_results:
+            first_u = self.current_results[0].offset_u
+            self.drift_u_initial_spin.setValue(first_u)
+            self.drift_u_final_spin.setValue(first_u)
 
         # Reset BB correction display
         self.correction_result = None
@@ -946,9 +1149,8 @@ class WLAnalyzerWindow(QMainWindow):
         self._update_summary_and_status()
 
     def _on_selection_changed(self):
-        row = self.results_table.currentRow()
-        if 0 <= row < len(self.current_results):
-            self.canvas.display_result(self.current_results[row], self.settings['field_width_mm'], self.settings['field_height_mm'])
+        if self.current_results:
+            self._display_current_image()
 
     def _on_cell_double_clicked(self, row, col):
         """Double-click on a row to edit angles."""
@@ -977,7 +1179,7 @@ class WLAnalyzerWindow(QMainWindow):
             self.results_table.item(row, 3).setText(f"{table:.0f}")
 
             # Update image display
-            self.canvas.display_result(result, self.settings['field_width_mm'], self.settings['field_height_mm'])
+            self._display_current_image()
 
     def _recalculate_selected(self):
         """Recalculate the selected result with updated collimator angle."""
@@ -1010,7 +1212,48 @@ class WLAnalyzerWindow(QMainWindow):
             self._update_summary_and_status()
 
             # Update image
-            self.canvas.display_result(result, self.settings['field_width_mm'], self.settings['field_height_mm'])
+            self._display_current_image()
+
+    def _apply_drift_correction(self):
+        """Apply linear temporal drift correction to the u offset of all results."""
+        if not self.current_results:
+            return
+        u_initial = self.drift_u_initial_spin.value()
+        u_final = self.drift_u_final_spin.value()
+        manager = DriftCorrectionManager(u_initial, u_final)
+        manager.apply_to_results(self.current_results)
+
+        # Update Drift u column (col 7) in the table
+        self.results_table.blockSignals(True)
+        for i, result in enumerate(self.current_results):
+            item = self.results_table.item(i, 7)
+            if item:
+                item.setText(f"{result.drift_corrected_u:.2f}")
+        self.results_table.blockSignals(False)
+
+        drift = u_final - u_initial
+        self.drift_status_label.setText(
+            f"Applied: total drift = {drift:+.3f} mm  "
+            f"(BB correction will use Drift u)"
+        )
+        self.drift_status_label.setStyleSheet(
+            "color: #005500; font-size: 9px; font-weight: bold;"
+        )
+        self.clear_drift_btn.setEnabled(True)
+
+    def _clear_drift_correction(self):
+        """Remove drift correction from all results."""
+        for result in self.current_results:
+            result.drift_corrected_u = None
+        self.results_table.blockSignals(True)
+        for i in range(len(self.current_results)):
+            item = self.results_table.item(i, 7)
+            if item:
+                item.setText("--")
+        self.results_table.blockSignals(False)
+        self.drift_status_label.setText("")
+        self.drift_status_label.setStyleSheet("color: gray; font-size: 9px;")
+        self.clear_drift_btn.setEnabled(False)
 
     def _calculate_bb_correction(self):
         """Calculate BB position using least squares optimization."""
@@ -1026,12 +1269,14 @@ class WLAnalyzerWindow(QMainWindow):
             QMessageBox.warning(self, "No Data", "All images are excluded.")
             return
 
+        # Use drift-corrected u if available, otherwise raw u
+        drift_active = any(r.drift_corrected_u is not None for r in active)
         measurements = [
             WLMeasurement(
                 gantry_deg=r.gantry_angle,
                 collimator_deg=r.collimator_angle,
                 couch_deg=r.table_angle,
-                du=r.offset_u,
+                du=r.drift_corrected_u if r.drift_corrected_u is not None else r.offset_u,
                 dv=r.offset_v,
             )
             for r in active
@@ -1040,9 +1285,9 @@ class WLAnalyzerWindow(QMainWindow):
         try:
             self.correction_result = find_bb_position(measurements)
 
-            # Update BB labels
+            u_src = " (drift-corrected u)" if drift_active else ""
             self.bb_labels["BB X (Lateral)"].setText(
-                f"BB X (Lateral): {self.correction_result.bb_x:.3f} mm")
+                f"BB X (Lateral): {self.correction_result.bb_x:.3f} mm{u_src}")
             self.bb_labels["BB Y (Longitudinal)"].setText(
                 f"BB Y (Longitudinal): {self.correction_result.bb_y:.3f} mm")
             self.bb_labels["BB Z (Vertical)"].setText(
@@ -1054,9 +1299,9 @@ class WLAnalyzerWindow(QMainWindow):
             self.bb_labels["Isocenter Walk"].setText(
                 f"Isocenter Walk: {self.correction_result.max_residual_2d:.3f} mm")
 
-            # Clear all corrected columns first
+            # Clear all BB-corrected columns (cols 8-10) first
             for i in range(len(self.current_results)):
-                for col in range(7, 10):
+                for col in range(8, 11):
                     item = self.results_table.item(i, col)
                     if item:
                         item.setText("--")
@@ -1068,19 +1313,19 @@ class WLAnalyzerWindow(QMainWindow):
                 res_v = self.correction_result.residuals_v[j]
                 res_2d = self.correction_result.residuals_2d[j]
 
-                self.results_table.item(table_row, 7).setText(f"{res_u:.2f}")
-                self.results_table.item(table_row, 8).setText(f"{res_v:.2f}")
-                self.results_table.item(table_row, 9).setText(f"{res_2d:.2f}")
+                self.results_table.item(table_row, 8).setText(f"{res_u:.2f}")
+                self.results_table.item(table_row, 9).setText(f"{res_v:.2f}")
+                self.results_table.item(table_row, 10).setText(f"{res_2d:.2f}")
 
                 # Color code corrected columns based on residual
                 if res_2d > 1.0:
-                    for col in range(7, 10):
+                    for col in range(8, 11):
                         self.results_table.item(table_row, col).setBackground(Qt.red)
                 elif res_2d > 0.5:
-                    for col in range(7, 10):
+                    for col in range(8, 11):
                         self.results_table.item(table_row, col).setBackground(Qt.yellow)
                 else:
-                    for col in range(7, 10):
+                    for col in range(8, 11):
                         self.results_table.item(table_row, col).setBackground(Qt.green)
 
             # Update status based on corrected isocenter radius
@@ -1316,11 +1561,21 @@ class WLAnalyzerWindow(QMainWindow):
         # Individual results table — active images only
         elements.append(Paragraph("Individual Image Results", heading_style))
 
-        if self.correction_result:
+        drift_active_pdf = any(r.drift_corrected_u is not None for r in active_results)
+
+        if self.correction_result and drift_active_pdf:
+            results_header = ["G", "C", "T", "u (mm)", "v (mm)", "2D (mm)",
+                               "Drift u", "Corr u", "Corr v", "Corr 2D"]
+            col_widths = [0.45*inch, 0.45*inch, 0.45*inch, 0.6*inch, 0.6*inch, 0.6*inch,
+                          0.6*inch, 0.6*inch, 0.6*inch, 0.6*inch]
+        elif self.correction_result:
             results_header = ["G", "C", "T", "u (mm)", "v (mm)", "2D (mm)",
                                "Corr u", "Corr v", "Corr 2D"]
             col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.7*inch, 0.7*inch, 0.7*inch,
                           0.7*inch, 0.7*inch, 0.7*inch]
+        elif drift_active_pdf:
+            results_header = ["Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)", "Drift u"]
+            col_widths = [0.7*inch, 0.7*inch, 0.7*inch, 0.9*inch, 0.9*inch, 0.9*inch, 0.9*inch]
         else:
             results_header = ["Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)"]
             col_widths = [0.8*inch, 0.8*inch, 0.8*inch, 1*inch, 1*inch, 1*inch]
@@ -1337,6 +1592,9 @@ class WLAnalyzerWindow(QMainWindow):
                 f"{result.offset_v:.2f}",
                 f"{result.offset_2d:.2f}",
             ]
+            if drift_active_pdf:
+                du_corr = result.drift_corrected_u
+                row.append(f"{du_corr:.2f}" if du_corr is not None else "--")
 
             if self.correction_result:
                 res_2d = self.correction_result.residuals_2d[j]
@@ -1358,6 +1616,8 @@ class WLAnalyzerWindow(QMainWindow):
 
         results_table = Table(results_data, colWidths=col_widths)
 
+        # BB-corrected columns start at PDF col 7 (with drift) or 6 (without drift)
+        bb_col_start = 7 if drift_active_pdf else 6
         table_style = [
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -1374,7 +1634,9 @@ class WLAnalyzerWindow(QMainWindow):
         if self.correction_result:
             for j, row_color in enumerate(row_colors):
                 if row_color:
-                    table_style.append(('BACKGROUND', (6, j+1), (8, j+1), row_color))
+                    table_style.append(
+                        ('BACKGROUND', (bb_col_start, j+1), (-1, j+1), row_color)
+                    )
         else:
             for j, row_color in enumerate(row_colors):
                 if row_color:
@@ -1417,8 +1679,10 @@ class WLAnalyzerWindow(QMainWindow):
         elements.append(PageBreak())
         elements.append(Paragraph("Image Analysis Visualization", heading_style))
         corr_note = " * = BB-corrected residual." if self.correction_result else ""
+        pdf_excursion_mm = float(np.max([r.offset_2d for r in active_results]))
         elements.append(Paragraph(
-            "Green cross = radiation field center | Red cross = BB center. "
+            "Green cross = radiation field center | Red cross = BB center | "
+            f"Orange circle = BB excursion range ({pdf_excursion_mm:.2f} mm). "
             f"Images zoomed to field size with 20% margin.{corr_note}",
             small_style))
         elements.append(Spacer(1, 4))
@@ -1438,6 +1702,12 @@ class WLAnalyzerWindow(QMainWindow):
                     'g+', markersize=8, markeredgewidth=1.5)
             ax.plot(result.bb_center[1], result.bb_center[0],
                     'r+', markersize=8, markeredgewidth=1.5)
+            excursion_px = pdf_excursion_mm / result.pixel_spacing
+            ax.add_patch(plt.Circle(
+                (result.field_center[1], result.field_center[0]),
+                excursion_px,
+                fill=False, color='orange', linewidth=0.8, linestyle='-',
+            ))
             field_half_w_px = self.settings['field_width_mm'] / result.pixel_spacing / 2 * 1.2
             field_half_h_px = self.settings['field_height_mm'] / result.pixel_spacing / 2 * 1.2
             fc_row, fc_col = result.field_center
