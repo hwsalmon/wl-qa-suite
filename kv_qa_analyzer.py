@@ -1040,6 +1040,7 @@ class KVQAAnalyzerWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setDesktopFileName("kv-qa-analyzer")
     window = KVQAAnalyzerWindow()
     window.show()
     sys.exit(app.exec())

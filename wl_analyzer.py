@@ -1449,6 +1449,7 @@ class WLAnalyzerWindow(QMainWindow):
 
 def main():
     app = QApplication(sys.argv)
+    app.setDesktopFileName("wl-analyzer")
     window = WLAnalyzerWindow()
     window.show()
     sys.exit(app.exec())
