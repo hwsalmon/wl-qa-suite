@@ -8,12 +8,23 @@ Uses IEC 61217 coordinate system:
 - Z: Vertical (positive up)
 
 Finds the 3D BB position relative to the average radiation isocenter
-using least squares optimization, then calculates the true isocenter
-variance after correcting for the static BB offset.
+using a minimax (Chebyshev) fit — the BB offset that minimizes the
+*worst-case* 2D residual across all views — then reports the true
+isocenter walk (max residual) after correcting for that static BB
+offset.
+
+A minimax fit is used instead of ordinary least squares because
+"isocenter walk" is itself a worst-case (max) metric, not a mean one:
+least squares minimizes the average squared error and can therefore
+*increase* the single worst residual while improving the average,
+which produced isocenter-walk numbers that were worse than the raw,
+uncorrected offsets and did not match independent laser-based
+isocenter measurements. Minimizing the max residual directly avoids
+that failure mode and is the correct objective for this metric.
 """
 
 import numpy as np
-from scipy.optimize import least_squares
+from scipy.optimize import minimize
 from dataclasses import dataclass
 from typing import List, Tuple
 
@@ -102,16 +113,13 @@ def project_bb_to_imager(
     return du, dv
 
 
-def cost_function(
+def _residuals_2d(
     bb_xyz: np.ndarray,
     measurements: List[WLMeasurement],
     use_couch_angles: bool = False
 ) -> np.ndarray:
     """
-    Cost function for least squares optimization.
-
-    Calculates the difference between measured 2D offsets and predicted
-    projections of a static 3D BB position.
+    2D residual magnitude at each measurement for a trial static BB position.
 
     Parameters
     ----------
@@ -125,21 +133,14 @@ def cost_function(
     Returns
     -------
     np.ndarray
-        Residuals [du1, dv1, du2, dv2, ...] for all measurements
+        2D residual magnitude (mm) for each measurement
     """
     residuals = []
-
     for m in measurements:
         gantry_rad = np.radians(m.gantry_deg)
         couch_rad = np.radians(m.couch_deg) if use_couch_angles else 0.0
-
-        # Predict BB projection for this geometry
         pred_du, pred_dv = project_bb_to_imager(bb_xyz, gantry_rad, couch_rad)
-
-        # Residual = measured - predicted
-        residuals.append(m.du - pred_du)
-        residuals.append(m.dv - pred_dv)
-
+        residuals.append(np.hypot(m.du - pred_du, m.dv - pred_dv))
     return np.array(residuals)
 
 
@@ -148,7 +149,8 @@ def find_bb_position(
     use_couch_angles: bool = False
 ) -> WLCorrectionResult:
     """
-    Find the 3D BB position using least squares optimization.
+    Find the 3D BB position using a minimax (Chebyshev) fit — the static
+    BB offset that minimizes the worst-case 2D residual across all views.
 
     Parameters
     ----------
@@ -168,14 +170,13 @@ def find_bb_position(
     # Initial guess: BB at origin
     x0 = np.array([0.0, 0.0, 0.0])
 
-    # Run least squares optimization
-    result = least_squares(
-        cost_function,
+    # Minimize the worst-case (max) 2D residual directly, since that is
+    # the quantity reported as "isocenter walk".
+    result = minimize(
+        lambda xyz: float(np.max(_residuals_2d(xyz, measurements, use_couch_angles))),
         x0,
-        args=(measurements, use_couch_angles),
-        method='lm',  # Levenberg-Marquardt
-        ftol=1e-10,
-        xtol=1e-10,
+        method='Nelder-Mead',
+        options={'xatol': 1e-6, 'fatol': 1e-8, 'maxiter': 5000},
     )
 
     bb_xyz = result.x

@@ -35,6 +35,8 @@ from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
 
+from wl_correction import WLMeasurement, find_bb_position, WLCorrectionResult
+
 # PDF generation imports
 try:
     from reportlab.lib import colors
@@ -616,6 +618,7 @@ class WLAnalyzerWindow(QMainWindow):
         self.analyzer = WLAnalyzer()
         self.current_results: list[WLResult] = []
         self.excluded_indices: set[int] = set()
+        self.correction_result: Optional[WLCorrectionResult] = None
         # Default settings
         self.settings = {
             'field_width_mm': 20.0,
@@ -824,15 +827,41 @@ class WLAnalyzerWindow(QMainWindow):
             self.summary_labels[key] = lbl
         right_layout.addWidget(summary_group)
 
+        # BB Correction group
+        bb_group = QGroupBox("BB Position Correction (IEC 61217, minimax fit)")
+        bb_layout = QVBoxLayout(bb_group)
+
+        bb_info = QLabel(
+            "Finds the static 3D BB offset that minimizes the worst-case "
+            "residual across all views (not the average) — matching how "
+            "isocenter walk is defined and measured."
+        )
+        bb_info.setWordWrap(True)
+        bb_info.setStyleSheet("color: gray; font-size: 9px;")
+        bb_layout.addWidget(bb_info)
+
+        self.calc_bb_btn = QPushButton("Calculate BB Correction")
+        self.calc_bb_btn.clicked.connect(self._calculate_bb_correction)
+        self.calc_bb_btn.setEnabled(False)
+        bb_layout.addWidget(self.calc_bb_btn)
+
+        self.bb_labels = {}
+        for key in ["BB X (Lateral)", "BB Y (Longitudinal)", "BB Z (Vertical)",
+                    "BB 3D Magnitude", "Mean Residual", "Isocenter Walk"]:
+            lbl = QLabel(f"{key}: --")
+            bb_layout.addWidget(lbl)
+            self.bb_labels[key] = lbl
+        right_layout.addWidget(bb_group)
+
         # Results table
         results_group = QGroupBox("Individual Results")
         results_layout = QVBoxLayout(results_group)
 
         self.results_table = QTableWidget()
-        self.results_table.setColumnCount(9)
+        self.results_table.setColumnCount(12)
         self.results_table.setHorizontalHeaderLabels([
             "Use", "Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)",
-            "Type", "Dir (°)"
+            "Type", "Dir (°)", "Corr u", "Corr v", "Corr 2D"
         ])
         self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
@@ -957,8 +986,12 @@ class WLAnalyzerWindow(QMainWindow):
         self.excluded_indices.clear()
         self.results_table.setRowCount(0)
         self.canvas.clear()
+        self.correction_result = None
+        for key in self.bb_labels:
+            self.bb_labels[key].setText(f"{key}: --")
         self.edit_angles_btn.setEnabled(False)
         self.recalc_btn.setEnabled(False)
+        self.calc_bb_btn.setEnabled(False)
         self.export_pdf_action.setEnabled(False)
         self._update_summary_and_status()
 
@@ -986,6 +1019,10 @@ class WLAnalyzerWindow(QMainWindow):
             self.results_table.setItem(i, 7, QTableWidgetItem(self._classify_result(result)))
             self.results_table.setItem(i, 8, QTableWidgetItem(
                 f"{self._displacement_direction(result.offset_u, result.offset_v):.0f}°"))
+            # BB-corrected columns (10-12), filled in by _calculate_bb_correction
+            self.results_table.setItem(i, 9, QTableWidgetItem("--"))
+            self.results_table.setItem(i, 10, QTableWidgetItem("--"))
+            self.results_table.setItem(i, 11, QTableWidgetItem("--"))
         self.results_table.blockSignals(False)
 
         self._update_summary_and_status()
@@ -993,7 +1030,13 @@ class WLAnalyzerWindow(QMainWindow):
         # Enable edit buttons
         self.edit_angles_btn.setEnabled(True)
         self.recalc_btn.setEnabled(True)
+        self.calc_bb_btn.setEnabled(True)
         self.export_pdf_action.setEnabled(True)
+
+        # Reset BB correction display
+        self.correction_result = None
+        for key in self.bb_labels:
+            self.bb_labels[key].setText(f"{key}: --")
 
         if self.current_results:
             self.results_table.selectRow(0)
@@ -1117,6 +1160,90 @@ class WLAnalyzerWindow(QMainWindow):
         0° = pure +u (left on EPID at G0), 90° = pure +v (inferior)."""
         angle = float(np.degrees(np.arctan2(v, u)))
         return angle % 360.0
+
+    def _calculate_bb_correction(self):
+        """Find the static 3D BB offset via minimax fit and show corrected residuals."""
+        if not self.current_results:
+            return
+
+        active_indices = [i for i in range(len(self.current_results))
+                          if i not in self.excluded_indices]
+        active = [self.current_results[i] for i in active_indices]
+
+        if not active:
+            QMessageBox.warning(self, "No Data", "All images are excluded.")
+            return
+
+        measurements = [
+            WLMeasurement(
+                gantry_deg=r.gantry_angle,
+                collimator_deg=r.collimator_angle,
+                couch_deg=r.table_angle,
+                du=r.offset_u,
+                dv=r.offset_v,
+            )
+            for r in active
+        ]
+
+        try:
+            self.correction_result = find_bb_position(measurements)
+
+            self.bb_labels["BB X (Lateral)"].setText(
+                f"BB X (Lateral): {self.correction_result.bb_x:.3f} mm")
+            self.bb_labels["BB Y (Longitudinal)"].setText(
+                f"BB Y (Longitudinal): {self.correction_result.bb_y:.3f} mm")
+            self.bb_labels["BB Z (Vertical)"].setText(
+                f"BB Z (Vertical): {self.correction_result.bb_z:.3f} mm")
+            self.bb_labels["BB 3D Magnitude"].setText(
+                f"BB 3D Magnitude: {self.correction_result.bb_3d:.3f} mm")
+            self.bb_labels["Mean Residual"].setText(
+                f"Mean Residual: {self.correction_result.mean_residual_2d:.3f} mm")
+            self.bb_labels["Isocenter Walk"].setText(
+                f"Isocenter Walk: {self.correction_result.max_residual_2d:.3f} mm")
+
+            # Clear all BB-corrected columns first
+            for i in range(len(self.current_results)):
+                for col in range(9, 12):
+                    item = self.results_table.item(i, col)
+                    if item:
+                        item.setText("--")
+                        item.setBackground(self.results_table.palette().base())
+
+            # Fill in corrected values for active rows only
+            for j, table_row in enumerate(active_indices):
+                res_u = self.correction_result.residuals_u[j]
+                res_v = self.correction_result.residuals_v[j]
+                res_2d = self.correction_result.residuals_2d[j]
+
+                self.results_table.item(table_row, 9).setText(f"{res_u:.2f}")
+                self.results_table.item(table_row, 10).setText(f"{res_v:.2f}")
+                self.results_table.item(table_row, 11).setText(f"{res_2d:.2f}")
+
+                if res_2d > 1.0:
+                    for col in range(9, 12):
+                        self.results_table.item(table_row, col).setBackground(Qt.red)
+                elif res_2d > 0.5:
+                    for col in range(9, 12):
+                        self.results_table.item(table_row, col).setBackground(Qt.yellow)
+                else:
+                    for col in range(9, 12):
+                        self.results_table.item(table_row, col).setBackground(Qt.green)
+
+            # Update status based on corrected isocenter radius
+            iso_radius = self.correction_result.max_residual_2d
+            if iso_radius <= 1.0:
+                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
+                self.status_label.setStyleSheet(
+                    "font-size: 14pt; font-weight: bold; padding: 10px; "
+                    "background-color: #90EE90; color: #006400;")
+            else:
+                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
+                self.status_label.setStyleSheet(
+                    "font-size: 14pt; font-weight: bold; padding: 10px; "
+                    "background-color: #FFB6C1; color: #8B0000;")
+
+        except Exception as e:
+            QMessageBox.warning(self, "Calculation Error", f"Failed to calculate BB position: {e}")
 
     def _export_pdf_report(self):
         """Export analysis results to a PDF report."""
@@ -1256,7 +1383,10 @@ class WLAnalyzerWindow(QMainWindow):
             "at multiple gantry, collimator, and couch angles. For each image the radiation field "
             "center was located by edge detection and the BB center by peak signal intensity. "
             "The 2D offset (u: cross-plane, v: in-plane) between BB and field center was computed "
-            "at isocenter. Pass criterion: max 2D offset ≤ 1.0 mm (AAPM TG-142)."
+            "at isocenter. Optionally, a static 3D BB placement offset (IEC 61217) can be estimated "
+            "by a minimax fit — the offset minimizing the worst-case residual across all views — to "
+            "separate BB seating error from true isocenter walk. Pass criterion: max 2D offset "
+            "(or isocenter walk after BB correction) ≤ 1.0 mm (AAPM TG-142)."
         )
         elements.append(Paragraph(method_text, normal_style))
         elements.append(Spacer(1, 4))
@@ -1296,15 +1426,53 @@ class WLAnalyzerWindow(QMainWindow):
         elements.append(settings_table)
         elements.append(Spacer(1, 6))
 
+        # ── BB Correction Results ─────────────────────────────────────────────
+        if self.correction_result:
+            elements.append(Paragraph("BB Position Correction (IEC 61217, minimax fit)", heading_style))
+            iso_radius_bb = self.correction_result.max_residual_2d
+            iso_color = colors.HexColor('#C8F0C8') if iso_radius_bb <= 1.0 else colors.HexColor('#F0C8C8')
+            bb_data = [
+                ["Metric", "Value"],
+                ["BB X — Lateral (IEC)", f"{self.correction_result.bb_x:.3f} mm"],
+                ["BB Y — Longitudinal (IEC)", f"{self.correction_result.bb_y:.3f} mm"],
+                ["BB Z — Vertical (IEC)", f"{self.correction_result.bb_z:.3f} mm"],
+                ["BB 3D Displacement", f"{self.correction_result.bb_3d:.3f} mm"],
+                ["Mean Residual (Corrected)", f"{self.correction_result.mean_residual_2d:.3f} mm"],
+                ["Isocenter Walk (Max Residual)", f"{self.correction_result.max_residual_2d:.3f} mm"],
+            ]
+            bb_table = Table(bb_data, colWidths=[2.8*inch, 2*inch])
+            bb_table.setStyle(TableStyle([
+                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
+                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
+                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
+                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
+                ('FONTSIZE', (0, 0), (-1, -1), 8),
+                ('TOPPADDING', (0, 0), (-1, -1), 3),
+                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+                ('BACKGROUND', (0, 1), (-1, -2), colors.HexColor('#F5F5F5')),
+                ('BACKGROUND', (0, -1), (-1, -1), iso_color),
+                ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
+                ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
+            ]))
+            elements.append(bb_table)
+            elements.append(Spacer(1, 6))
+
         # Page break — individual results table and images go on page 2
         elements.append(PageBreak())
 
         # Individual results table — active images only
         elements.append(Paragraph("Individual Image Results", heading_style))
 
-        results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)"]
-        col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.5*inch,
-                      0.85*inch, 0.85*inch, 0.85*inch]
+        if self.correction_result:
+            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)",
+                               "Corr u", "Corr v", "Corr 2D"]
+            col_widths = [0.42*inch, 0.42*inch, 0.42*inch, 0.42*inch,
+                          0.62*inch, 0.62*inch, 0.62*inch,
+                          0.62*inch, 0.62*inch, 0.62*inch]
+        else:
+            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)"]
+            col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.5*inch,
+                          0.85*inch, 0.85*inch, 0.85*inch]
 
         results_data = [results_header]
         row_colors = []
@@ -1319,12 +1487,26 @@ class WLAnalyzerWindow(QMainWindow):
                 f"{result.offset_v:.2f}",
                 f"{result.offset_2d:.2f}",
             ]
-            if result.offset_2d > 1.0:
-                row_colors.append(colors.lightcoral)
-            elif result.offset_2d > 0.5:
-                row_colors.append(colors.lightyellow)
+            if self.correction_result:
+                res_2d = self.correction_result.residuals_2d[j]
+                row.extend([
+                    f"{self.correction_result.residuals_u[j]:.2f}",
+                    f"{self.correction_result.residuals_v[j]:.2f}",
+                    f"{res_2d:.2f}",
+                ])
+                if res_2d > 1.0:
+                    row_colors.append(colors.lightcoral)
+                elif res_2d > 0.5:
+                    row_colors.append(colors.lightyellow)
+                else:
+                    row_colors.append(colors.lightgreen)
             else:
-                row_colors.append(colors.lightgreen)
+                if result.offset_2d > 1.0:
+                    row_colors.append(colors.lightcoral)
+                elif result.offset_2d > 0.5:
+                    row_colors.append(colors.lightyellow)
+                else:
+                    row_colors.append(colors.lightgreen)
 
             results_data.append(row)
 
@@ -1343,17 +1525,22 @@ class WLAnalyzerWindow(QMainWindow):
              [colors.HexColor('#FFFFFF'), colors.HexColor('#F0F0F0')]),
         ]
 
+        bb_col = 9 if self.correction_result else 6
         for j, row_color in enumerate(row_colors):
             if row_color:
-                table_style.append(('BACKGROUND', (6, j+1), (6, j+1), row_color))
+                table_style.append(('BACKGROUND', (bb_col, j+1), (bb_col, j+1), row_color))
 
         results_table.setStyle(TableStyle(table_style))
         elements.append(results_table)
         elements.append(Spacer(1, 8))
 
         # ── Pass / Fail verdict ───────────────────────────────────────────────
-        iso_radius = float(np.max(active_offsets))
-        verdict_metric = f"Max 2D Offset: {iso_radius:.2f} mm"
+        if self.correction_result:
+            iso_radius = self.correction_result.max_residual_2d
+            verdict_metric = f"Isocenter Walk (BB Corrected): {iso_radius:.2f} mm"
+        else:
+            iso_radius = float(np.max(active_offsets))
+            verdict_metric = f"Max 2D Offset: {iso_radius:.2f} mm"
 
         verdict_color = colors.HexColor('#1a7a1a') if iso_radius <= 1.0 else colors.HexColor('#a00000')
         verdict_bg = colors.HexColor('#C8F0C8') if iso_radius <= 1.0 else colors.HexColor('#F0C8C8')
@@ -1379,9 +1566,10 @@ class WLAnalyzerWindow(QMainWindow):
         # ── Image Visualization — images flow across pages as needed ──────────
         elements.append(PageBreak())
         elements.append(Paragraph("Image Analysis Visualization", heading_style))
+        corr_note = " * = BB-corrected residual." if self.correction_result else ""
         elements.append(Paragraph(
             "Green cross = radiation field center | Red cross = BB center | "
-            "Images zoomed to field size with 20% margin.",
+            f"Images zoomed to field size with 20% margin.{corr_note}",
             small_style))
         elements.append(Spacer(1, 4))
 
@@ -1405,7 +1593,10 @@ class WLAnalyzerWindow(QMainWindow):
             fc_row, fc_col = result.field_center
             ax.set_xlim(fc_col - field_half_w_px, fc_col + field_half_w_px)
             ax.set_ylim(fc_row + field_half_h_px, fc_row - field_half_h_px)
-            disp_label = f"{result.offset_2d:.2f} mm"
+            if self.correction_result:
+                disp_label = f"{self.correction_result.residuals_2d[i]:.2f} mm*"
+            else:
+                disp_label = f"{result.offset_2d:.2f} mm"
             offset_label = (f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} "
                             f"T{result.table_angle:.0f}\n{disp_label}")
             ax.set_title(offset_label, fontsize=6.5)
