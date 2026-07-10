@@ -32,12 +32,8 @@ from PySide6.QtGui import QAction
 import matplotlib
 matplotlib.use('Qt5Agg')
 from matplotlib.backends.backend_qtagg import FigureCanvasQTAgg as FigureCanvas
-from matplotlib.backends.backend_qtagg import NavigationToolbar2QT as NavigationToolbar
 from matplotlib.figure import Figure
 import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D  # noqa: F401 — registers 3D projection
-
-from wl_correction import WLMeasurement, find_bb_position, WLCorrectionResult
 
 # PDF generation imports
 try:
@@ -70,14 +66,6 @@ class WLResult:
     image_array: np.ndarray
     # Field corners for rotated rectangle display [(row, col), ...]
     field_corners: list = field(default_factory=list)
-    # Temporal drift-corrected u offset (set by DriftCorrectionManager)
-    drift_corrected_u: Optional[float] = None
-    # Acquisition sequence number parsed from SeriesDescription (e.g. "01 + G000...")
-    seq_num: int = 0
-    # Bending-fine-corrected offsets (set by _apply_bending_fine_to_table)
-    bending_fine_u: Optional[float] = None
-    bending_fine_v: Optional[float] = None
-    bending_fine_2d: Optional[float] = None
 
 
 class WLAnalyzer:
@@ -354,12 +342,6 @@ class WLAnalyzer:
             series_desc = getattr(ds, 'SeriesDescription', '')
             study_desc = getattr(ds, 'StudyDescription', '')
 
-            # Parse acquisition sequence number from leading digits in SeriesDescription
-            seq_num = 0
-            seq_match = re.match(r'^(\d+)', series_desc.strip())
-            if seq_match:
-                seq_num = int(seq_match.group(1))
-
             gantry, collimator, table = self._parse_angles_from_description(series_desc)
             if gantry == 0 and collimator == 0 and table == 0:
                 gantry, collimator, table = self._parse_angles_from_description(study_desc)
@@ -405,7 +387,6 @@ class WLAnalyzer:
                 pixel_spacing=pixel_spacing_iso,
                 image_array=image,
                 field_corners=field_corners,
-                seq_num=seq_num,
             )
         except Exception as e:
             print(f"Error analyzing {file_path}: {e}")
@@ -441,44 +422,6 @@ class WLAnalyzer:
             "max_offset_2d": np.max(offsets_2d),
             "std_offset_2d": np.std(offsets_2d),
         }
-
-
-class DriftCorrectionManager:
-    """
-    Corrects linear temporal drift in the u (cross-plane / MLC-edge) direction.
-
-    On an Elekta Versa HD, the X-direction field edges are defined entirely by
-    the MLC.  Small, non-constant leaf-position shifts during a multi-angle
-    acquisition cause the apparent field centre to drift monotonically over
-    time.  By repeating the reference field (G0 C0 T0) at the start and end of
-    the sequence, the total u-drift can be measured and removed via linear
-    interpolation.
-
-    The correction assumes drift is zero at the first image and grows linearly
-    to (u_final − u_initial) at the last image.  Each intermediate image is
-    corrected proportionally to its sequential position.
-    """
-
-    def __init__(self, u_initial: float, u_final: float):
-        self.u_initial = u_initial
-        self.u_final = u_final
-        self.drift_total = u_final - u_initial  # total drift over the sequence
-
-    def correction_at(self, index: int, total: int) -> float:
-        """Drift to subtract from the raw u reading at sequence position index."""
-        if total <= 1:
-            return 0.0
-        return self.drift_total * index / (total - 1)
-
-    def apply(self, u_raw: float, index: int, total: int) -> float:
-        """Return drift-corrected u offset for image at position index."""
-        return u_raw - self.correction_at(index, total)
-
-    def apply_to_results(self, results: list) -> None:
-        """Set drift_corrected_u on each WLResult in-place."""
-        n = len(results)
-        for i, r in enumerate(results):
-            r.drift_corrected_u = self.apply(r.offset_u, i, n)
 
 
 class AngleEditDialog(QDialog):
@@ -619,8 +562,7 @@ class ImageCanvas(FigureCanvas):
         self.draw()
 
     def display_result(self, result: WLResult, field_width_mm: float = 40.0,
-                       field_height_mm: float = None,
-                       excursion_radius_mm: float = None):
+                       field_height_mm: float = None):
         """Display an image with analysis overlays, zoomed to radiation field."""
         if field_height_mm is None:
             field_height_mm = field_width_mm
@@ -649,16 +591,6 @@ class ImageCanvas(FigureCanvas):
         self.ax.add_patch(circle_field)
         self.ax.add_patch(circle_bb)
 
-        if excursion_radius_mm is not None and excursion_radius_mm > 0:
-            excursion_radius_px = excursion_radius_mm / result.pixel_spacing
-            excursion_circle = plt.Circle(
-                (result.field_center[1], result.field_center[0]),
-                excursion_radius_px,
-                fill=False, color='orange', linewidth=1.5, linestyle='-',
-                label=f'BB excursion ({excursion_radius_mm:.2f} mm)',
-            )
-            self.ax.add_patch(excursion_circle)
-
         self.ax.set_title(
             f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} T{result.table_angle:.0f}\n"
             f"Offset: {result.offset_2d:.2f} mm")
@@ -684,11 +616,6 @@ class WLAnalyzerWindow(QMainWindow):
         self.analyzer = WLAnalyzer()
         self.current_results: list[WLResult] = []
         self.excluded_indices: set[int] = set()
-        self.correction_result: Optional[WLCorrectionResult] = None
-        # Bending fine correction state
-        self.bending_fine_error_u: float = 0.0
-        self.bending_fine_error_v: float = 0.0
-        self.bending_fine_active: bool = False
         # Default settings
         self.settings = {
             'field_width_mm': 20.0,
@@ -733,14 +660,7 @@ class WLAnalyzerWindow(QMainWindow):
             self.status_label.setText("")
             return
 
-        if self.bending_fine_active:
-            offsets_2d = [
-                float(np.sqrt((r.offset_u - self.bending_fine_error_u)**2 +
-                              (r.offset_v - self.bending_fine_error_v)**2))
-                for r in active
-            ]
-        else:
-            offsets_2d = [r.offset_2d for r in active]
+        offsets_2d = [r.offset_2d for r in active]
         n = len(active)
         mean_2d = float(np.mean(offsets_2d))
         max_2d = float(np.max(offsets_2d))
@@ -843,11 +763,6 @@ class WLAnalyzerWindow(QMainWindow):
         self.canvas = ImageCanvas(self)
         left_layout.addWidget(self.canvas)
 
-        self.excursion_check = QCheckBox("Show BB excursion circle")
-        self.excursion_check.setChecked(False)
-        self.excursion_check.stateChanged.connect(self._refresh_canvas)
-        left_layout.addWidget(self.excursion_check)
-
         # Right panel - Controls and results
         right_panel = QWidget()
         right_layout = QVBoxLayout(right_panel)
@@ -899,7 +814,7 @@ class WLAnalyzerWindow(QMainWindow):
         right_layout.addLayout(btn_layout)
 
         # Summary group
-        self.summary_group = QGroupBox("Summary (Raw Offsets)")
+        self.summary_group = QGroupBox("Summary")
         summary_group = self.summary_group
         summary_layout = QVBoxLayout(summary_group)
         self.summary_labels = {}
@@ -909,112 +824,15 @@ class WLAnalyzerWindow(QMainWindow):
             self.summary_labels[key] = lbl
         right_layout.addWidget(summary_group)
 
-        # Bending Fine Correction group
-        bf_group = QGroupBox("Bending Fine Correction (Focal Spot / Beam Steering)")
-        bf_layout = QVBoxLayout(bf_group)
-
-        bf_info = QLabel(
-            "Baseline G0/C0/T0 offset ≈ static focal spot displacement. "
-            "Subtracting it removes beam-steering error from all images."
-        )
-        bf_info.setWordWrap(True)
-        bf_info.setStyleSheet("color: gray; font-size: 9px;")
-        bf_layout.addWidget(bf_info)
-
-        bf_error_row = QHBoxLayout()
-        self.bf_lr_label = QLabel("L-R (u): --")
-        self.bf_gt_label = QLabel("G-T (v): --")
-        bf_error_row.addWidget(QLabel("Calculated BF Error:"))
-        bf_error_row.addWidget(self.bf_lr_label)
-        bf_error_row.addWidget(self.bf_gt_label)
-        bf_layout.addLayout(bf_error_row)
-
-        bf_btn_row = QHBoxLayout()
-        self.apply_bf_btn = QPushButton("Apply Bending Fine Correction")
-        self.apply_bf_btn.setCheckable(True)
-        self.apply_bf_btn.setEnabled(False)
-        self.apply_bf_btn.toggled.connect(self._on_bending_fine_toggled)
-        bf_btn_row.addWidget(self.apply_bf_btn)
-        bf_layout.addLayout(bf_btn_row)
-
-        self.bf_mode_label = QLabel("RAW DATA")
-        self.bf_mode_label.setAlignment(Qt.AlignCenter)
-        self.bf_mode_label.setStyleSheet("font-weight: bold; color: gray; padding: 2px;")
-        bf_layout.addWidget(self.bf_mode_label)
-
-        right_layout.addWidget(bf_group)
-
-        # BB Correction group
-        bb_group = QGroupBox("BB Position Correction (IEC 61217)")
-        bb_layout = QVBoxLayout(bb_group)
-
-        self.calc_bb_btn = QPushButton("Calculate BB Correction")
-        self.calc_bb_btn.clicked.connect(self._calculate_bb_correction)
-        self.calc_bb_btn.setEnabled(False)
-        bb_layout.addWidget(self.calc_bb_btn)
-
-        self.view_3d_btn = QPushButton("3D Isocenter View...")
-        self.view_3d_btn.clicked.connect(self._open_3d_view)
-        self.view_3d_btn.setEnabled(False)
-        bb_layout.addWidget(self.view_3d_btn)
-
-        self.bb_labels = {}
-        for key in ["BB X (Lateral)", "BB Y (Longitudinal)", "BB Z (Vertical)",
-                    "BB 3D Magnitude", "Mean Residual", "Isocenter Walk"]:
-            lbl = QLabel(f"{key}: --")
-            bb_layout.addWidget(lbl)
-            self.bb_labels[key] = lbl
-        right_layout.addWidget(bb_group)
-
-        # Temporal drift correction group
-        drift_group = QGroupBox("Temporal Drift Correction (u direction)")
-        drift_layout = QFormLayout(drift_group)
-
-        drift_info = QLabel(
-            "Repeat G0/C0/T0 at start and end of sequence to measure MLC drift."
-        )
-        drift_info.setWordWrap(True)
-        drift_info.setStyleSheet("color: gray; font-size: 9px;")
-        drift_layout.addRow(drift_info)
-
-        self.drift_u_initial_spin = QDoubleSpinBox()
-        self.drift_u_initial_spin.setRange(-10.0, 10.0)
-        self.drift_u_initial_spin.setDecimals(3)
-        self.drift_u_initial_spin.setSuffix(" mm")
-        drift_layout.addRow("u (first ref):", self.drift_u_initial_spin)
-
-        self.drift_u_final_spin = QDoubleSpinBox()
-        self.drift_u_final_spin.setRange(-10.0, 10.0)
-        self.drift_u_final_spin.setDecimals(3)
-        self.drift_u_final_spin.setSuffix(" mm")
-        drift_layout.addRow("u (last ref):", self.drift_u_final_spin)
-
-        drift_btn_row = QHBoxLayout()
-        self.apply_drift_btn = QPushButton("Apply Drift Correction")
-        self.apply_drift_btn.clicked.connect(self._apply_drift_correction)
-        self.apply_drift_btn.setEnabled(False)
-        drift_btn_row.addWidget(self.apply_drift_btn)
-        self.clear_drift_btn = QPushButton("Clear")
-        self.clear_drift_btn.clicked.connect(self._clear_drift_correction)
-        self.clear_drift_btn.setEnabled(False)
-        drift_btn_row.addWidget(self.clear_drift_btn)
-        drift_layout.addRow(drift_btn_row)
-
-        self.drift_status_label = QLabel("")
-        self.drift_status_label.setStyleSheet("color: gray; font-size: 9px;")
-        drift_layout.addRow(self.drift_status_label)
-
-        right_layout.addWidget(drift_group)
-
         # Results table
         results_group = QGroupBox("Individual Results")
         results_layout = QVBoxLayout(results_group)
 
         self.results_table = QTableWidget()
-        self.results_table.setColumnCount(13)
+        self.results_table.setColumnCount(9)
         self.results_table.setHorizontalHeaderLabels([
             "Use", "Gantry", "Coll", "Table", "u (mm)", "v (mm)", "2D (mm)",
-            "Type", "Dir (°)", "Drift u", "Corr u", "Corr v", "Corr 2D"
+            "Type", "Dir (°)"
         ])
         self.results_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
         self.results_table.horizontalHeader().setSectionResizeMode(0, QHeaderView.Fixed)
@@ -1054,13 +872,6 @@ class WLAnalyzerWindow(QMainWindow):
         splitter.setSizes([600, 400])
         layout.addWidget(splitter)
 
-    def _get_excursion_radius_mm(self) -> Optional[float]:
-        """Return max 2D offset across active results, or None if unavailable."""
-        active = self._active_results()
-        if not active:
-            return None
-        return float(np.max([r.offset_2d for r in active]))
-
     def _display_current_image(self):
         """Refresh the canvas for the currently selected row."""
         row = self.results_table.currentRow()
@@ -1068,18 +879,11 @@ class WLAnalyzerWindow(QMainWindow):
             row = 0
         if not (0 <= row < len(self.current_results)):
             return
-        excursion = self._get_excursion_radius_mm() if self.excursion_check.isChecked() else None
         self.canvas.display_result(
             self.current_results[row],
             self.settings['field_width_mm'],
             self.settings['field_height_mm'],
-            excursion_radius_mm=excursion,
         )
-
-    def _refresh_canvas(self):
-        """Re-render current image when excursion toggle changes."""
-        if self.current_results:
-            self._display_current_image()
 
     def _on_machine_changed(self, index):
         sad = self.machine_combo.currentData()
@@ -1153,17 +957,9 @@ class WLAnalyzerWindow(QMainWindow):
         self.excluded_indices.clear()
         self.results_table.setRowCount(0)
         self.canvas.clear()
-        self.correction_result = None
-        self.view_3d_btn.setEnabled(False)
-        for key in self.bb_labels:
-            self.bb_labels[key].setText(f"{key}: --")
         self.edit_angles_btn.setEnabled(False)
         self.recalc_btn.setEnabled(False)
-        self.calc_bb_btn.setEnabled(False)
         self.export_pdf_action.setEnabled(False)
-        self.apply_drift_btn.setEnabled(False)
-        self.clear_drift_btn.setEnabled(False)
-        self.drift_status_label.setText("")
         self._update_summary_and_status()
 
     def _update_display(self):
@@ -1190,136 +986,17 @@ class WLAnalyzerWindow(QMainWindow):
             self.results_table.setItem(i, 7, QTableWidgetItem(self._classify_result(result)))
             self.results_table.setItem(i, 8, QTableWidgetItem(
                 f"{self._displacement_direction(result.offset_u, result.offset_v):.0f}°"))
-            # Drift u (col 9) and BB corrected (cols 10-12)
-            self.results_table.setItem(i, 9, QTableWidgetItem("--"))
-            self.results_table.setItem(i, 10, QTableWidgetItem("--"))
-            self.results_table.setItem(i, 11, QTableWidgetItem("--"))
-            self.results_table.setItem(i, 12, QTableWidgetItem("--"))
         self.results_table.blockSignals(False)
 
         self._update_summary_and_status()
 
-        # Enable edit and drift buttons; reset drift state
+        # Enable edit buttons
         self.edit_angles_btn.setEnabled(True)
         self.recalc_btn.setEnabled(True)
-        self.calc_bb_btn.setEnabled(True)
         self.export_pdf_action.setEnabled(True)
-        self.apply_drift_btn.setEnabled(True)
-        self.clear_drift_btn.setEnabled(False)
-        self.drift_status_label.setText("")
-
-        # Auto-detect drift references and duplicate images
-        self._auto_detect_drift_and_duplicates()
-
-        # Reset BB correction display
-        self.correction_result = None
-        self.view_3d_btn.setEnabled(False)
-        for key in self.bb_labels:
-            self.bb_labels[key].setText(f"{key}: --")
-
-        # Reset bending fine correction state
-        self.bending_fine_active = False
-        self.apply_bf_btn.blockSignals(True)
-        self.apply_bf_btn.setChecked(False)
-        self.apply_bf_btn.setText("Apply Bending Fine Correction")
-        self.apply_bf_btn.blockSignals(False)
-        self.bf_mode_label.setText("RAW DATA")
-        self.bf_mode_label.setStyleSheet("font-weight: bold; color: gray; padding: 2px;")
-        self.summary_group.setTitle("Summary (Raw Offsets)")
-
-        # Auto-detect bending fine error from baseline image
-        self._detect_bending_fine_error()
 
         if self.current_results:
             self.results_table.selectRow(0)
-
-    def _auto_detect_drift_and_duplicates(self):
-        """
-        Auto-detect temporal drift references and duplicate/couch images.
-
-        Finds repeated (G, C, T) angle groups — the pair that appears most
-        likely represents the pre/post-test reference field.  The one with
-        the lower sequence number (earlier in the acquisition) is used as
-        u_initial; the higher sequence number as u_final.
-
-        Images that are exact duplicates (identical u, v, and angles) beyond
-        the first occurrence are auto-excluded.  A note is shown in the drift
-        status label so the user knows what was detected.
-        """
-        if not self.current_results:
-            return
-
-        from collections import defaultdict
-
-        # Group results by rounded angle triple
-        angle_groups = defaultdict(list)
-        for i, r in enumerate(self.current_results):
-            key = (round(r.gantry_angle), round(r.collimator_angle), round(r.table_angle))
-            angle_groups[key].append((i, r))
-
-        notes = []
-
-        # --- Drift reference detection ---
-        # Find the angle group with the most repeated images (likely the reference field).
-        # Prefer G=0/C=0/T=0 if present and has 2+ members.
-        ref_group = None
-        ref_key = (0, 0, 0)
-        if ref_key in angle_groups and len(angle_groups[ref_key]) >= 2:
-            ref_group = angle_groups[ref_key]
-        else:
-            # Fall back to whichever group has the most repeats
-            for key, group in angle_groups.items():
-                if len(group) >= 2:
-                    if ref_group is None or len(group) > len(ref_group):
-                        ref_group = group
-
-        if ref_group and len(ref_group) >= 2:
-            # Sort by seq_num (acquisition order) if available, else by index
-            ref_group_sorted = sorted(ref_group, key=lambda x: (x[1].seq_num or 0, x[0]))
-            first_ref = ref_group_sorted[0][1]
-            last_ref = ref_group_sorted[-1][1]
-            self.drift_u_initial_spin.setValue(first_ref.offset_u)
-            self.drift_u_final_spin.setValue(last_ref.offset_u)
-            drift = last_ref.offset_u - first_ref.offset_u
-            if abs(drift) > 0.005:
-                notes.append(f"Drift refs: seq{first_ref.seq_num:02d}→seq{last_ref.seq_num:02d}, "
-                              f"u drift={drift:+.3f} mm")
-        else:
-            # No drift pair found — both spinboxes stay at first result u
-            first_u = self.current_results[0].offset_u
-            self.drift_u_initial_spin.setValue(first_u)
-            self.drift_u_final_spin.setValue(first_u)
-
-        # --- Duplicate detection ---
-        # Within each angle group, exclude images whose (u, v) match a previously
-        # seen image to within 0.005 mm (same data in two directories).
-        self.results_table.blockSignals(True)
-        n_dupes = 0
-        for key, group in angle_groups.items():
-            seen_uv: list[tuple[float, float]] = []
-            for idx, r in group:
-                uv = (round(r.offset_u, 2), round(r.offset_v, 2))
-                if uv in seen_uv:
-                    # Duplicate — auto-uncheck
-                    self.excluded_indices.add(idx)
-                    chk = self.results_table.item(idx, 0)
-                    if chk:
-                        chk.setCheckState(Qt.Unchecked)
-                    for col in range(1, self.results_table.columnCount()):
-                        cell = self.results_table.item(idx, col)
-                        if cell:
-                            cell.setForeground(Qt.gray)
-                    n_dupes += 1
-                else:
-                    seen_uv.append(uv)
-        self.results_table.blockSignals(False)
-
-        if n_dupes:
-            notes.append(f"{n_dupes} duplicate(s) auto-excluded")
-
-        if notes:
-            self.drift_status_label.setText("Auto-detected: " + " | ".join(notes))
-            self.drift_status_label.setStyleSheet("color: #004488; font-size: 9px;")
 
     def _on_table_item_changed(self, item):
         """Handle checkbox toggle in the Use column."""
@@ -1404,22 +1081,10 @@ class WLAnalyzerWindow(QMainWindow):
             result.offset_2d = np.sqrt(result.offset_u**2 + result.offset_v**2)
 
             # Update display (col 0 = checkbox, offsets start at col 4)
-            if self.bending_fine_active:
-                bf_u = result.offset_u - self.bending_fine_error_u
-                bf_v = result.offset_v - self.bending_fine_error_v
-                bf_2d = float(np.sqrt(bf_u**2 + bf_v**2))
-                result.bending_fine_u = bf_u
-                result.bending_fine_v = bf_v
-                result.bending_fine_2d = bf_2d
-                self.results_table.item(row, 4).setText(f"{bf_u:.2f}")
-                self.results_table.item(row, 5).setText(f"{bf_v:.2f}")
-                self.results_table.item(row, 6).setText(f"{bf_2d:.2f}")
-                disp_u, disp_v = bf_u, bf_v
-            else:
-                self.results_table.item(row, 4).setText(f"{result.offset_u:.2f}")
-                self.results_table.item(row, 5).setText(f"{result.offset_v:.2f}")
-                self.results_table.item(row, 6).setText(f"{result.offset_2d:.2f}")
-                disp_u, disp_v = result.offset_u, result.offset_v
+            self.results_table.item(row, 4).setText(f"{result.offset_u:.2f}")
+            self.results_table.item(row, 5).setText(f"{result.offset_v:.2f}")
+            self.results_table.item(row, 6).setText(f"{result.offset_2d:.2f}")
+            disp_u, disp_v = result.offset_u, result.offset_v
             # Update Type and Dir columns
             self.results_table.item(row, 7).setText(self._classify_result(result))
             self.results_table.item(row, 8).setText(
@@ -1452,286 +1117,6 @@ class WLAnalyzerWindow(QMainWindow):
         0° = pure +u (left on EPID at G0), 90° = pure +v (inferior)."""
         angle = float(np.degrees(np.arctan2(v, u)))
         return angle % 360.0
-
-    def _open_3d_view(self):
-        """Open the 3D isocenter analysis dialog."""
-        if not self.correction_result:
-            QMessageBox.information(self, "BB Correction Required",
-                                    "Run BB correction first to populate the 3D view.")
-            return
-        active_indices = [i for i in range(len(self.current_results))
-                          if i not in self.excluded_indices]
-        active = [self.current_results[i] for i in active_indices]
-        dlg = Isocenter3DViewDialog(
-            results=active,
-            correction_result=self.correction_result,
-            bending_fine_active=self.bending_fine_active,
-            bending_fine_error_u=self.bending_fine_error_u,
-            bending_fine_error_v=self.bending_fine_error_v,
-            parent=self,
-        )
-        dlg.show()
-
-    def _detect_bending_fine_error(self):
-        """Find earliest G=0, C=0, T=0 image and store its offsets as BF error."""
-        candidates = [
-            r for r in self.current_results
-            if round(r.gantry_angle) == 0
-            and round(r.collimator_angle) == 0
-            and round(r.table_angle) == 0
-        ]
-        if not candidates:
-            self.bf_lr_label.setText("L-R (u): -- (no G0/C0/T0 found)")
-            self.bf_gt_label.setText("G-T (v): --")
-            self.bending_fine_error_u = 0.0
-            self.bending_fine_error_v = 0.0
-            self.apply_bf_btn.setEnabled(False)
-            return
-
-        baseline = min(candidates, key=lambda r: (r.seq_num, 0))
-        self.bending_fine_error_u = baseline.offset_u
-        self.bending_fine_error_v = baseline.offset_v
-        self.bf_lr_label.setText(f"L-R (u): {self.bending_fine_error_u:+.3f} mm")
-        self.bf_gt_label.setText(f"G-T (v): {self.bending_fine_error_v:+.3f} mm")
-        self.apply_bf_btn.setEnabled(True)
-
-    def _on_bending_fine_toggled(self, checked: bool):
-        """Apply or remove the bending fine correction across all results."""
-        self.bending_fine_active = checked
-        if checked:
-            self._apply_bending_fine_to_table()
-            self.bf_mode_label.setText("BENDING FINE CORRECTED")
-            self.bf_mode_label.setStyleSheet(
-                "font-weight: bold; color: white; background-color: #2060A0; "
-                "padding: 3px; border-radius: 3px;")
-            self.summary_group.setTitle("Summary (Bending Fine Corrected)")
-            self.apply_bf_btn.setText("Clear Bending Fine Correction")
-        else:
-            self._restore_raw_to_table()
-            self.bf_mode_label.setText("RAW DATA")
-            self.bf_mode_label.setStyleSheet(
-                "font-weight: bold; color: gray; padding: 2px;")
-            self.summary_group.setTitle("Summary (Raw Offsets)")
-            self.apply_bf_btn.setText("Apply Bending Fine Correction")
-
-        self._update_summary_and_status()
-
-        # Invalidate BB correction — inputs have changed
-        self.correction_result = None
-        self.view_3d_btn.setEnabled(False)
-        for key in self.bb_labels:
-            self.bb_labels[key].setText(f"{key}: --")
-        self.results_table.blockSignals(True)
-        for i in range(len(self.current_results)):
-            for col in range(10, 13):
-                item = self.results_table.item(i, col)
-                if item:
-                    item.setText("--")
-                    item.setBackground(self.results_table.palette().base())
-        self.results_table.blockSignals(False)
-
-    def _apply_bending_fine_to_table(self):
-        """Write BF-corrected u/v/2D into table columns 4-6 and update Dir (col 8)."""
-        self.results_table.blockSignals(True)
-        for i, result in enumerate(self.current_results):
-            bf_u = result.offset_u - self.bending_fine_error_u
-            bf_v = result.offset_v - self.bending_fine_error_v
-            bf_2d = float(np.sqrt(bf_u**2 + bf_v**2))
-            result.bending_fine_u = bf_u
-            result.bending_fine_v = bf_v
-            result.bending_fine_2d = bf_2d
-            for col, val in [(4, bf_u), (5, bf_v), (6, bf_2d)]:
-                item = self.results_table.item(i, col)
-                if item:
-                    item.setText(f"{val:.2f}")
-            item_dir = self.results_table.item(i, 8)
-            if item_dir:
-                item_dir.setText(f"{self._displacement_direction(bf_u, bf_v):.0f}°")
-        self.results_table.blockSignals(False)
-
-    def _restore_raw_to_table(self):
-        """Restore table columns 4-6 to raw offsets and clear BF attributes."""
-        self.results_table.blockSignals(True)
-        for i, result in enumerate(self.current_results):
-            result.bending_fine_u = None
-            result.bending_fine_v = None
-            result.bending_fine_2d = None
-            for col, val in [(4, result.offset_u), (5, result.offset_v), (6, result.offset_2d)]:
-                item = self.results_table.item(i, col)
-                if item:
-                    item.setText(f"{val:.2f}")
-            item_dir = self.results_table.item(i, 8)
-            if item_dir:
-                item_dir.setText(f"{self._displacement_direction(result.offset_u, result.offset_v):.0f}°")
-        self.results_table.blockSignals(False)
-
-    def _apply_drift_correction(self):
-        """Apply linear temporal drift correction to the u offset of all results."""
-        if not self.current_results:
-            return
-        u_initial = self.drift_u_initial_spin.value()
-        u_final = self.drift_u_final_spin.value()
-        manager = DriftCorrectionManager(u_initial, u_final)
-        manager.apply_to_results(self.current_results)
-
-        # Update Drift u column (col 9) in the table
-        self.results_table.blockSignals(True)
-        for i, result in enumerate(self.current_results):
-            item = self.results_table.item(i, 9)
-            if item:
-                item.setText(f"{result.drift_corrected_u:.2f}")
-        self.results_table.blockSignals(False)
-
-        drift = u_final - u_initial
-        self.drift_status_label.setText(
-            f"Applied: total drift = {drift:+.3f} mm  "
-            f"(BB correction will use Drift u)"
-        )
-        self.drift_status_label.setStyleSheet(
-            "color: #005500; font-size: 9px; font-weight: bold;"
-        )
-        self.clear_drift_btn.setEnabled(True)
-
-    def _clear_drift_correction(self):
-        """Remove drift correction from all results."""
-        for result in self.current_results:
-            result.drift_corrected_u = None
-        self.results_table.blockSignals(True)
-        for i in range(len(self.current_results)):
-            item = self.results_table.item(i, 9)
-            if item:
-                item.setText("--")
-        self.results_table.blockSignals(False)
-        self.drift_status_label.setText("")
-        self.drift_status_label.setStyleSheet("color: gray; font-size: 9px;")
-        self.clear_drift_btn.setEnabled(False)
-
-    def _calculate_bb_correction(self):
-        """Calculate BB position using least squares optimization."""
-        if not self.current_results:
-            return
-
-        # Use only active (non-excluded) results
-        active_indices = [i for i in range(len(self.current_results))
-                          if i not in self.excluded_indices]
-        active = [self.current_results[i] for i in active_indices]
-
-        if not active:
-            QMessageBox.warning(self, "No Data", "All images are excluded.")
-            return
-
-        # Auto-apply drift correction if it has not been applied yet and the
-        # spinbox values indicate a non-zero drift.
-        drift_already_applied = any(r.drift_corrected_u is not None
-                                    for r in self.current_results)
-        if not drift_already_applied:
-            u_initial = self.drift_u_initial_spin.value()
-            u_final = self.drift_u_final_spin.value()
-            if abs(u_final - u_initial) > 0.005:
-                manager = DriftCorrectionManager(u_initial, u_final)
-                manager.apply_to_results(self.current_results)
-                drift = u_final - u_initial
-                self.results_table.blockSignals(True)
-                for i, result in enumerate(self.current_results):
-                    item = self.results_table.item(i, 9)
-                    if item:
-                        item.setText(f"{result.drift_corrected_u:.2f}")
-                self.results_table.blockSignals(False)
-                self.drift_status_label.setText(
-                    f"Auto-applied drift = {drift:+.3f} mm before BB correction"
-                )
-                self.drift_status_label.setStyleSheet(
-                    "color: #005500; font-size: 9px; font-weight: bold;"
-                )
-                self.clear_drift_btn.setEnabled(True)
-
-        # Refresh active list (drift_corrected_u may now be set)
-        active = [self.current_results[i] for i in active_indices]
-
-        # Use drift-corrected u if available, otherwise raw u.
-        # Subtract bending fine error if that correction is active.
-        drift_active = any(r.drift_corrected_u is not None for r in active)
-        measurements = []
-        for r in active:
-            du_raw = r.drift_corrected_u if r.drift_corrected_u is not None else r.offset_u
-            dv_raw = r.offset_v
-            if self.bending_fine_active:
-                du = du_raw - self.bending_fine_error_u
-                dv = dv_raw - self.bending_fine_error_v
-            else:
-                du = du_raw
-                dv = dv_raw
-            measurements.append(WLMeasurement(
-                gantry_deg=r.gantry_angle,
-                collimator_deg=r.collimator_angle,
-                couch_deg=r.table_angle,
-                du=du,
-                dv=dv,
-            ))
-
-        try:
-            self.correction_result = find_bb_position(measurements)
-
-            u_src = " (drift-corrected u)" if drift_active else ""
-            self.bb_labels["BB X (Lateral)"].setText(
-                f"BB X (Lateral): {self.correction_result.bb_x:.3f} mm{u_src}")
-            self.bb_labels["BB Y (Longitudinal)"].setText(
-                f"BB Y (Longitudinal): {self.correction_result.bb_y:.3f} mm")
-            self.bb_labels["BB Z (Vertical)"].setText(
-                f"BB Z (Vertical): {self.correction_result.bb_z:.3f} mm")
-            self.bb_labels["BB 3D Magnitude"].setText(
-                f"BB 3D Magnitude: {self.correction_result.bb_3d:.3f} mm")
-            self.bb_labels["Mean Residual"].setText(
-                f"Mean Residual: {self.correction_result.mean_residual_2d:.3f} mm")
-            self.bb_labels["Isocenter Walk"].setText(
-                f"Isocenter Walk: {self.correction_result.max_residual_2d:.3f} mm")
-
-            # Clear all BB-corrected columns (cols 10-12) first
-            for i in range(len(self.current_results)):
-                for col in range(10, 13):
-                    item = self.results_table.item(i, col)
-                    if item:
-                        item.setText("--")
-                        item.setBackground(self.results_table.palette().base())
-
-            # Fill in corrected values for active rows only
-            for j, table_row in enumerate(active_indices):
-                res_u = self.correction_result.residuals_u[j]
-                res_v = self.correction_result.residuals_v[j]
-                res_2d = self.correction_result.residuals_2d[j]
-
-                self.results_table.item(table_row, 10).setText(f"{res_u:.2f}")
-                self.results_table.item(table_row, 11).setText(f"{res_v:.2f}")
-                self.results_table.item(table_row, 12).setText(f"{res_2d:.2f}")
-
-                # Color code corrected columns based on residual
-                if res_2d > 1.0:
-                    for col in range(10, 13):
-                        self.results_table.item(table_row, col).setBackground(Qt.red)
-                elif res_2d > 0.5:
-                    for col in range(10, 13):
-                        self.results_table.item(table_row, col).setBackground(Qt.yellow)
-                else:
-                    for col in range(10, 13):
-                        self.results_table.item(table_row, col).setBackground(Qt.green)
-
-            self.view_3d_btn.setEnabled(True)
-
-            # Update status based on corrected isocenter radius
-            iso_radius = self.correction_result.max_residual_2d
-            if iso_radius <= 1.0:
-                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
-                self.status_label.setStyleSheet(
-                    "font-size: 14pt; font-weight: bold; padding: 10px; "
-                    "background-color: #90EE90; color: #006400;")
-            else:
-                self.status_label.setText(f"Isocenter Walk: {iso_radius:.2f} mm (BB corrected)")
-                self.status_label.setStyleSheet(
-                    "font-size: 14pt; font-weight: bold; padding: 10px; "
-                    "background-color: #FFB6C1; color: #8B0000;")
-
-        except Exception as e:
-            QMessageBox.warning(self, "Calculation Error", f"Failed to calculate BB position: {e}")
 
     def _export_pdf_report(self):
         """Export analysis results to a PDF report."""
@@ -1870,10 +1255,8 @@ class WLAnalyzerWindow(QMainWindow):
             "mechanical isocenter (ball-bearing phantom). DICOM RTIMAGE portal images were acquired "
             "at multiple gantry, collimator, and couch angles. For each image the radiation field "
             "center was located by edge detection and the BB center by peak signal intensity. "
-            "The 2D offset (u: cross-plane, v: in-plane) was computed at isocenter. A 3D BB "
-            "position was then estimated by least-squares optimization (IEC 61217) to separate "
-            "a static BB displacement from true isocenter walk (residual after BB correction). "
-            "Pass criterion: isocenter walk ≤ 1.0 mm (AAPM TG-142)."
+            "The 2D offset (u: cross-plane, v: in-plane) between BB and field center was computed "
+            "at isocenter. Pass criterion: max 2D offset ≤ 1.0 mm (AAPM TG-142)."
         )
         elements.append(Paragraph(method_text, normal_style))
         elements.append(Spacer(1, 4))
@@ -1913,128 +1296,40 @@ class WLAnalyzerWindow(QMainWindow):
         elements.append(settings_table)
         elements.append(Spacer(1, 6))
 
-        # ── Bending Fine Correction ───────────────────────────────────────────
-        if self.bending_fine_active:
-            elements.append(Paragraph("Bending Fine Correction Applied", heading_style))
-            bf_text = (
-                f"A static focal spot displacement was identified from the baseline "
-                f"(G=0°, C=0°, T=0°) image and subtracted from all measurements prior "
-                f"to analysis. Calculated error — L-R (u): "
-                f"<b>{self.bending_fine_error_u:+.3f} mm</b>, "
-                f"G-T (v): <b>{self.bending_fine_error_v:+.3f} mm</b>. "
-                f"All offsets and isocenter calculations below reflect bending-fine-corrected values."
-            )
-            elements.append(Paragraph(bf_text, normal_style))
-            elements.append(Spacer(1, 6))
-
-        # ── BB Correction Results ─────────────────────────────────────────────
-        if self.correction_result:
-            elements.append(Paragraph("BB Position Correction (IEC 61217)", heading_style))
-            iso_radius = self.correction_result.max_residual_2d
-            iso_color = colors.HexColor('#C8F0C8') if iso_radius <= 1.0 else colors.HexColor('#F0C8C8')
-            bb_data = [
-                ["Metric", "Value"],
-                ["BB X — Lateral (IEC)", f"{self.correction_result.bb_x:.3f} mm"],
-                ["BB Y — Longitudinal (IEC)", f"{self.correction_result.bb_y:.3f} mm"],
-                ["BB Z — Vertical (IEC)", f"{self.correction_result.bb_z:.3f} mm"],
-                ["BB 3D Displacement", f"{self.correction_result.bb_3d:.3f} mm"],
-                ["Mean Residual (Corrected)", f"{self.correction_result.mean_residual_2d:.3f} mm"],
-                ["Isocenter Walk (Max Residual)", f"{self.correction_result.max_residual_2d:.3f} mm"],
-            ]
-            bb_table = Table(bb_data, colWidths=[2.8*inch, 2*inch])
-            bb_table.setStyle(TableStyle([
-                ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
-                ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
-                ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-                ('FONTNAME', (0, 0), (-1, 0), 'Helvetica-Bold'),
-                ('FONTSIZE', (0, 0), (-1, -1), 8),
-                ('TOPPADDING', (0, 0), (-1, -1), 3),
-                ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-                ('BACKGROUND', (0, 1), (-1, -2), colors.HexColor('#F5F5F5')),
-                ('BACKGROUND', (0, -1), (-1, -1), iso_color),
-                ('FONTNAME', (0, -1), (-1, -1), 'Helvetica-Bold'),
-                ('GRID', (0, 0), (-1, -1), 0.5, colors.grey),
-            ]))
-            elements.append(bb_table)
-            elements.append(Spacer(1, 6))
-
         # Page break — individual results table and images go on page 2
         elements.append(PageBreak())
 
         # Individual results table — active images only
         elements.append(Paragraph("Individual Image Results", heading_style))
 
-        drift_active_pdf = any(r.drift_corrected_u is not None for r in active_results)
-
-        if self.correction_result and drift_active_pdf:
-            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)",
-                               "Drift u", "Corr u", "Corr v", "Corr 2D"]
-            col_widths = [0.38*inch, 0.38*inch, 0.38*inch, 0.38*inch,
-                          0.55*inch, 0.55*inch, 0.55*inch,
-                          0.55*inch, 0.55*inch, 0.55*inch, 0.55*inch]
-        elif self.correction_result:
-            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)",
-                               "Corr u", "Corr v", "Corr 2D"]
-            col_widths = [0.42*inch, 0.42*inch, 0.42*inch, 0.42*inch,
-                          0.62*inch, 0.62*inch, 0.62*inch,
-                          0.62*inch, 0.62*inch, 0.62*inch]
-        elif drift_active_pdf:
-            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)", "Drift u"]
-            col_widths = [0.45*inch, 0.45*inch, 0.45*inch, 0.45*inch,
-                          0.7*inch, 0.7*inch, 0.7*inch, 0.7*inch]
-        else:
-            results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)"]
-            col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.5*inch,
-                          0.85*inch, 0.85*inch, 0.85*inch]
+        results_header = ["G", "C", "T", "Type", "u (mm)", "v (mm)", "2D (mm)"]
+        col_widths = [0.5*inch, 0.5*inch, 0.5*inch, 0.5*inch,
+                      0.85*inch, 0.85*inch, 0.85*inch]
 
         results_data = [results_header]
         row_colors = []
 
         for j, result in enumerate(active_results):
-            if self.bending_fine_active and result.bending_fine_u is not None:
-                disp_u = result.bending_fine_u
-                disp_v = result.bending_fine_v
-                disp_2d = result.bending_fine_2d
-            else:
-                disp_u = result.offset_u
-                disp_v = result.offset_v
-                disp_2d = result.offset_2d
             row = [
                 f"{result.gantry_angle:.0f}",
                 f"{result.collimator_angle:.0f}",
                 f"{result.table_angle:.0f}",
                 self._classify_result(result),
-                f"{disp_u:.2f}",
-                f"{disp_v:.2f}",
-                f"{disp_2d:.2f}",
+                f"{result.offset_u:.2f}",
+                f"{result.offset_v:.2f}",
+                f"{result.offset_2d:.2f}",
             ]
-            if drift_active_pdf:
-                du_corr = result.drift_corrected_u
-                row.append(f"{du_corr:.2f}" if du_corr is not None else "--")
-
-            if self.correction_result:
-                res_2d = self.correction_result.residuals_2d[j]
-                row.extend([
-                    f"{self.correction_result.residuals_u[j]:.2f}",
-                    f"{self.correction_result.residuals_v[j]:.2f}",
-                    f"{res_2d:.2f}",
-                ])
-                if res_2d > 1.0:
-                    row_colors.append(colors.lightcoral)
-                elif res_2d > 0.5:
-                    row_colors.append(colors.lightyellow)
-                else:
-                    row_colors.append(colors.lightgreen)
+            if result.offset_2d > 1.0:
+                row_colors.append(colors.lightcoral)
+            elif result.offset_2d > 0.5:
+                row_colors.append(colors.lightyellow)
             else:
-                row_colors.append(None)
+                row_colors.append(colors.lightgreen)
 
             results_data.append(row)
 
         results_table = Table(results_data, colWidths=col_widths)
 
-        # BB-corrected columns start at PDF col 8 (with drift) or 7 (without drift)
-        # (G, C, T, Type, u, v, 2D = 7 cols; Drift u shifts correction start by 1)
-        bb_col_start = 8 if drift_active_pdf else 7
         table_style = [
             ('BACKGROUND', (0, 0), (-1, 0), colors.HexColor('#404040')),
             ('TEXTCOLOR', (0, 0), (-1, 0), colors.whitesmoke),
@@ -2048,28 +1343,17 @@ class WLAnalyzerWindow(QMainWindow):
              [colors.HexColor('#FFFFFF'), colors.HexColor('#F0F0F0')]),
         ]
 
-        if self.correction_result:
-            for j, row_color in enumerate(row_colors):
-                if row_color:
-                    table_style.append(
-                        ('BACKGROUND', (bb_col_start, j+1), (-1, j+1), row_color)
-                    )
-        else:
-            for j, row_color in enumerate(row_colors):
-                if row_color:
-                    table_style.append(('BACKGROUND', (5, j+1), (5, j+1), row_color))
+        for j, row_color in enumerate(row_colors):
+            if row_color:
+                table_style.append(('BACKGROUND', (6, j+1), (6, j+1), row_color))
 
         results_table.setStyle(TableStyle(table_style))
         elements.append(results_table)
         elements.append(Spacer(1, 8))
 
         # ── Pass / Fail verdict ───────────────────────────────────────────────
-        if self.correction_result:
-            iso_radius = self.correction_result.max_residual_2d
-            verdict_metric = f"Isocenter Walk (BB Corrected): {iso_radius:.2f} mm"
-        else:
-            iso_radius = float(np.max(active_offsets))
-            verdict_metric = f"Max 2D Offset: {iso_radius:.2f} mm"
+        iso_radius = float(np.max(active_offsets))
+        verdict_metric = f"Max 2D Offset: {iso_radius:.2f} mm"
 
         verdict_color = colors.HexColor('#1a7a1a') if iso_radius <= 1.0 else colors.HexColor('#a00000')
         verdict_bg = colors.HexColor('#C8F0C8') if iso_radius <= 1.0 else colors.HexColor('#F0C8C8')
@@ -2095,20 +1379,9 @@ class WLAnalyzerWindow(QMainWindow):
         # ── Image Visualization — images flow across pages as needed ──────────
         elements.append(PageBreak())
         elements.append(Paragraph("Image Analysis Visualization", heading_style))
-        if self.correction_result:
-            corr_note = " * = BB-corrected residual."
-        elif self.bending_fine_active:
-            corr_note = " † = Bending-fine-corrected offset."
-        else:
-            corr_note = ""
-        if self.bending_fine_active and all(r.bending_fine_2d is not None for r in active_results):
-            pdf_excursion_mm = float(np.max([r.bending_fine_2d for r in active_results]))
-        else:
-            pdf_excursion_mm = float(np.max([r.offset_2d for r in active_results]))
         elements.append(Paragraph(
             "Green cross = radiation field center | Red cross = BB center | "
-            f"Orange circle = BB excursion range ({pdf_excursion_mm:.2f} mm). "
-            f"Images zoomed to field size with 20% margin.{corr_note}",
+            "Images zoomed to field size with 20% margin.",
             small_style))
         elements.append(Spacer(1, 4))
 
@@ -2127,24 +1400,12 @@ class WLAnalyzerWindow(QMainWindow):
                     'g+', markersize=8, markeredgewidth=1.5)
             ax.plot(result.bb_center[1], result.bb_center[0],
                     'r+', markersize=8, markeredgewidth=1.5)
-            excursion_px = pdf_excursion_mm / result.pixel_spacing
-            ax.add_patch(plt.Circle(
-                (result.field_center[1], result.field_center[0]),
-                excursion_px,
-                fill=False, color='orange', linewidth=0.8, linestyle='-',
-            ))
             field_half_w_px = self.settings['field_width_mm'] / result.pixel_spacing / 2 * 1.2
             field_half_h_px = self.settings['field_height_mm'] / result.pixel_spacing / 2 * 1.2
             fc_row, fc_col = result.field_center
             ax.set_xlim(fc_col - field_half_w_px, fc_col + field_half_w_px)
             ax.set_ylim(fc_row + field_half_h_px, fc_row - field_half_h_px)
-            if self.correction_result:
-                disp = self.correction_result.residuals_2d[i]
-                disp_label = f"{disp:.2f} mm*"
-            elif self.bending_fine_active and result.bending_fine_2d is not None:
-                disp_label = f"{result.bending_fine_2d:.2f} mm†"
-            else:
-                disp_label = f"{result.offset_2d:.2f} mm"
+            disp_label = f"{result.offset_2d:.2f} mm"
             offset_label = (f"G{result.gantry_angle:.0f} C{result.collimator_angle:.0f} "
                             f"T{result.table_angle:.0f}\n{disp_label}")
             ax.set_title(offset_label, fontsize=6.5)
@@ -2184,377 +1445,6 @@ class WLAnalyzerWindow(QMainWindow):
 
         # Build PDF
         doc.build(elements)
-
-
-class Isocenter3DViewDialog(QDialog):
-    """3D isometric view of WL analysis results with component breakdown."""
-
-    _TYPE_COLORS = {
-        "G":   "#2060D0",
-        "C":   "#20A040",
-        "T":   "#E06020",
-        "Ref": "#909090",
-        "Mix": "#A020A0",
-    }
-    _TYPE_LABELS = {
-        "G":   "Gantry rotation",
-        "C":   "Collimator rotation",
-        "T":   "Table rotation",
-        "Ref": "Baseline G0/C0/T0",
-        "Mix": "Mixed angles",
-    }
-
-    def __init__(self, results, correction_result, bending_fine_active,
-                 bending_fine_error_u, bending_fine_error_v, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("3D Isocenter Analysis")
-        self.setMinimumSize(1150, 700)
-        self.results = results
-        self.correction_result = correction_result
-        self.bending_fine_active = bending_fine_active
-        self.bending_fine_error_u = bending_fine_error_u
-        self.bending_fine_error_v = bending_fine_error_v
-        self._setup_ui()
-        self._render()
-
-    # ── helpers ──────────────────────────────────────────────────────────────
-
-    @staticmethod
-    def _classify(result) -> str:
-        g = round(result.gantry_angle) % 360 != 0
-        c = round(result.collimator_angle) % 360 != 0
-        t = round(result.table_angle) % 360 != 0
-        if not g and not c and not t:
-            return "Ref"
-        if g and not c and not t:
-            return "G"
-        if not g and c and not t:
-            return "C"
-        if not g and not c and t:
-            return "T"
-        return "Mix"
-
-    def _effective_offsets(self, result):
-        """Return (u, v) after drift and optional BF correction."""
-        u = result.drift_corrected_u if result.drift_corrected_u is not None else result.offset_u
-        v = result.offset_v
-        if self.bending_fine_active:
-            u -= self.bending_fine_error_u
-            v -= self.bending_fine_error_v
-        return float(u), float(v)
-
-    @staticmethod
-    def _back_project(u: float, v: float, gantry_deg: float) -> tuple:
-        """Approximate back-projection of EPID (u,v) to IEC 3D room coordinates.
-        At gantry G: u-axis maps to (cos G, 0, sin G) in XYZ, v-axis maps to Y."""
-        G = np.radians(gantry_deg)
-        return float(u * np.cos(G)), float(v), float(u * np.sin(G))
-
-    _TYPE_FULL = {
-        "G":   "Gantry Sag/Flex",
-        "C":   "Collimator Walk",
-        "T":   "Table Eccentricity",
-        "Ref": "Baseline",
-        "Mix": "Mixed",
-    }
-
-    # ── UI setup ─────────────────────────────────────────────────────────────
-
-    def _setup_ui(self):
-        layout = QHBoxLayout(self)
-
-        # ── Left: 3D canvas + toolbar ──────────────────────────────────────
-        plot_panel = QWidget()
-        plot_layout = QVBoxLayout(plot_panel)
-        self.fig3d = Figure(figsize=(7, 6), dpi=100)
-        self.canvas3d = FigureCanvas(self.fig3d)
-        toolbar = NavigationToolbar(self.canvas3d, self)
-        plot_layout.addWidget(toolbar)
-        plot_layout.addWidget(self.canvas3d)
-        layout.addWidget(plot_panel, stretch=3)
-
-        # ── Right: analysis panel ──────────────────────────────────────────
-        right = QWidget()
-        right_layout = QVBoxLayout(right)
-
-        # Walk contribution bar chart
-        contrib_group = QGroupBox("Isocenter Walk Contribution by Motion Axis")
-        contrib_layout = QVBoxLayout(contrib_group)
-        self.fig_contrib = Figure(figsize=(4, 2.2), dpi=90)
-        self.canvas_contrib = FigureCanvas(self.fig_contrib)
-        self.canvas_contrib.setMaximumHeight(200)
-        contrib_layout.addWidget(self.canvas_contrib)
-        right_layout.addWidget(contrib_group)
-
-        # Component displacement table
-        comp_group = QGroupBox("Residuals by Component")
-        comp_layout = QVBoxLayout(comp_group)
-        self.comp_table = QTableWidget()
-        self.comp_table.setColumnCount(6)
-        self.comp_table.setHorizontalHeaderLabels(
-            ["Type", "N", "Mean u (mm)", "Mean v (mm)", "Max 2D (mm)", "Dir (°)"]
-        )
-        self.comp_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.comp_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        comp_layout.addWidget(self.comp_table)
-        right_layout.addWidget(comp_group)
-
-        # Projected improvement table
-        proj_group = QGroupBox("Projected Improvement if Corrected")
-        proj_layout = QVBoxLayout(proj_group)
-        proj_note = QLabel(
-            "Isocenter walk re-computed after excluding each motion type — "
-            "approximates the gain from mechanical correction."
-        )
-        proj_note.setWordWrap(True)
-        proj_note.setStyleSheet("color: gray; font-size: 9px;")
-        proj_layout.addWidget(proj_note)
-        self.proj_table = QTableWidget()
-        self.proj_table.setColumnCount(4)
-        self.proj_table.setHorizontalHeaderLabels(
-            ["If Corrected", "Current Walk", "Projected Walk", "Gain"]
-        )
-        self.proj_table.horizontalHeader().setSectionResizeMode(QHeaderView.Stretch)
-        self.proj_table.setEditTriggers(QTableWidget.NoEditTriggers)
-        proj_layout.addWidget(self.proj_table)
-        right_layout.addWidget(proj_group)
-
-        # Legend
-        legend = QLabel(
-            "<b>Plot:</b> Dots = BB-corrected residuals (back-projected to IEC 3D). "
-            "Arrows = mean walk vector per motion axis. ★ = BB position. "
-            "Blue sphere = isocenter walk radius.<br>"
-            "<font color='#2060D0'>●→ Gantry</font> &nbsp;"
-            "<font color='#20A040'>●→ Coll</font> &nbsp;"
-            "<font color='#E06020'>●→ Table</font> &nbsp;"
-            "<font color='#909090'>●</font> Ref &nbsp;"
-            "<font color='#A020A0'>●</font> Mix"
-        )
-        legend.setWordWrap(True)
-        legend.setStyleSheet("font-size: 9px;")
-        right_layout.addWidget(legend)
-
-        layout.addWidget(right, stretch=2)
-
-    # ── rendering ─────────────────────────────────────────────────────────────
-
-    def _render(self):
-        self.fig3d.clear()
-        ax = self.fig3d.add_subplot(111, projection='3d')
-
-        cr = self.correction_result
-        # Collect back-projected 3D points and group by type
-        type_xyz: dict[str, list] = {k: [] for k in self._TYPE_COLORS}
-        plotted: dict[str, bool] = {}
-
-        for idx, result in enumerate(self.results):
-            typ = self._classify(result)
-            color = self._TYPE_COLORS[typ]
-            label = self._TYPE_LABELS[typ] if typ not in plotted else "_nolegend_"
-            plotted[typ] = True
-
-            res_u = float(cr.residuals_u[idx])
-            res_v = float(cr.residuals_v[idx])
-            x, y, z = self._back_project(res_u, res_v, result.gantry_angle)
-            type_xyz[typ].append((x, y, z))
-
-            ax.scatter([x], [y], [z], c=color, s=70, alpha=0.85,
-                       label=label, zorder=5, edgecolors='white', linewidths=0.3)
-            ax.plot([0, x], [0, y], [0, z], color=color, alpha=0.12, linewidth=0.6)
-
-            if typ == "G":
-                ax.text(x, y, z, f" G{result.gantry_angle:.0f}°", fontsize=5.5,
-                        color=color, alpha=0.7)
-
-        # ── Mean contribution arrows per motion axis ───────────────────────
-        # Draw one quiver arrow from origin to the mean back-projected position
-        # for each component type — length = RMS walk contribution in 3D
-        for typ in ["G", "C", "T"]:
-            pts = type_xyz[typ]
-            if not pts:
-                continue
-            mx = float(np.mean([p[0] for p in pts]))
-            my = float(np.mean([p[1] for p in pts]))
-            mz = float(np.mean([p[2] for p in pts]))
-            mag = float(np.sqrt(mx**2 + my**2 + mz**2))
-            if mag < 1e-4:
-                continue
-            color = self._TYPE_COLORS[typ]
-            full = self._TYPE_FULL[typ]
-            ax.quiver(0, 0, 0, mx, my, mz,
-                      color=color, linewidth=2.5, alpha=0.92,
-                      arrow_length_ratio=0.28, zorder=8,
-                      label=f"{full}: {mag:.3f} mm")
-            # Label at arrow tip
-            ax.text(mx * 1.05, my * 1.05, mz * 1.05,
-                    f"{full[:4]}\n{mag:.3f} mm",
-                    fontsize=6.5, color=color, fontweight='bold', alpha=0.9)
-
-        # BB position
-        ax.scatter([cr.bb_x], [cr.bb_y], [cr.bb_z], c='orange', s=220,
-                   marker='*', zorder=10,
-                   label=f"BB ({cr.bb_3d:.2f} mm from iso)")
-
-        # Isocenter walk sphere
-        r_iso = cr.max_residual_2d
-        if r_iso > 0:
-            u_s = np.linspace(0, 2 * np.pi, 24)
-            v_s = np.linspace(0, np.pi, 16)
-            xs = r_iso * np.outer(np.cos(u_s), np.sin(v_s))
-            ys = r_iso * np.outer(np.sin(u_s), np.sin(v_s))
-            zs = r_iso * np.outer(np.ones(24), np.cos(v_s))
-            ax.plot_wireframe(xs, ys, zs, alpha=0.07, color='royalblue', linewidth=0.3,
-                              label=f"Iso walk sphere ({r_iso:.2f} mm)")
-
-        ax.scatter([0], [0], [0], c='black', s=60, marker='+', zorder=10)
-
-        ax.set_xlabel('X  Lateral (mm)', fontsize=8, labelpad=2)
-        ax.set_ylabel('Y  Longitudinal (mm)', fontsize=8, labelpad=2)
-        ax.set_zlabel('Z  Vertical (mm)', fontsize=8, labelpad=2)
-        ax.tick_params(labelsize=7)
-
-        title_parts = ["3D Isocenter — BB-corrected residuals"]
-        if self.bending_fine_active:
-            title_parts.append("[BF corrected]")
-        title_parts.append(f"Walk = {r_iso:.3f} mm")
-        ax.set_title("  ".join(title_parts), fontsize=9)
-
-        ax.legend(loc='upper left', fontsize=7, framealpha=0.6)
-        ax.set_box_aspect([1, 1, 1])
-        ax.view_init(elev=22, azim=40)
-        self.fig3d.tight_layout()
-        self.canvas3d.draw()
-
-        self._populate_tables(type_xyz)
-
-    # ── analysis tables ───────────────────────────────────────────────────────
-
-    def _populate_tables(self, type_xyz: dict):
-        """Fill contribution chart, component table, and improvement table."""
-        cr = self.correction_result
-
-        # Group (u,v) residuals by component type
-        groups: dict[str, list] = {k: [] for k in self._TYPE_COLORS}
-        for idx, result in enumerate(self.results):
-            typ = self._classify(result)
-            ru = float(cr.residuals_u[idx])
-            rv = float(cr.residuals_v[idx])
-            groups[typ].append((ru, rv, result))
-
-        # Build per-type summary rows
-        comp_rows = []
-        for typ in ["G", "C", "T", "Ref", "Mix"]:
-            pts = groups[typ]
-            if not pts:
-                continue
-            us = [p[0] for p in pts]
-            vs = [p[1] for p in pts]
-            twods = [float(np.sqrt(u**2 + v**2)) for u, v in zip(us, vs)]
-            mean_u = float(np.mean(us))
-            mean_v = float(np.mean(vs))
-            max_2d = float(np.max(twods))
-            direction = float(np.degrees(np.arctan2(mean_v, mean_u))) % 360.0
-            comp_rows.append((typ, len(pts), mean_u, mean_v, max_2d, direction))
-
-        current_walk = cr.max_residual_2d
-
-        # ── Contribution bar chart ─────────────────────────────────────────
-        self.fig_contrib.clear()
-        ax_bar = self.fig_contrib.add_subplot(111)
-        if comp_rows:
-            # Only show primary motion types first (G, C, T), then others
-            ordered = sorted(comp_rows,
-                             key=lambda r: ["G", "C", "T", "Mix", "Ref"].index(r[0])
-                             if r[0] in ["G", "C", "T", "Mix", "Ref"] else 99)
-            bar_labels = [self._TYPE_FULL.get(r[0], r[0]) for r in ordered]
-            bar_vals   = [r[4] for r in ordered]
-            bar_colors = [self._TYPE_COLORS.get(r[0], '#808080') for r in ordered]
-
-            bars = ax_bar.barh(bar_labels, bar_vals, color=bar_colors,
-                               alpha=0.82, edgecolor='white', height=0.55)
-            ax_bar.axvline(current_walk, color='#CC0000', linestyle='--',
-                           linewidth=1.4, label=f'Total: {current_walk:.3f} mm')
-            for bar, val in zip(bars, bar_vals):
-                ax_bar.text(val + 0.01 * max(bar_vals + [current_walk], default=1),
-                            bar.get_y() + bar.get_height() / 2,
-                            f'{val:.3f}', va='center', ha='left',
-                            fontsize=8, fontweight='bold')
-            xlim = max(max(bar_vals, default=0), current_walk) * 1.35 or 1.0
-            ax_bar.set_xlim(0, xlim)
-            ax_bar.set_xlabel('Max 2D Residual (mm)', fontsize=8)
-            ax_bar.legend(fontsize=8, loc='lower right')
-        ax_bar.tick_params(labelsize=8)
-        ax_bar.set_title('Walk Contribution per Motion Axis', fontsize=8.5,
-                         fontweight='bold')
-        self.fig_contrib.tight_layout(pad=0.4)
-        self.canvas_contrib.draw()
-
-        # ── Component table ────────────────────────────────────────────────
-        self.comp_table.setRowCount(len(comp_rows))
-        for row_i, (typ, n, mu, mv, max2, direc) in enumerate(comp_rows):
-            for col_i, text in enumerate(
-                [typ, str(n), f"{mu:+.3f}", f"{mv:+.3f}", f"{max2:.3f}", f"{direc:.0f}°"]
-            ):
-                item = QTableWidgetItem(text)
-                item.setTextAlignment(Qt.AlignCenter)
-                self.comp_table.setItem(row_i, col_i, item)
-            item_2d = self.comp_table.item(row_i, 4)
-            if max2 > 1.0:
-                item_2d.setBackground(Qt.red)
-            elif max2 > 0.5:
-                item_2d.setBackground(Qt.yellow)
-            else:
-                item_2d.setBackground(Qt.green)
-
-        # ── Projected improvement table ────────────────────────────────────
-        from wl_correction import WLMeasurement, find_bb_position as _find_bb
-
-        proj_rows = []
-        for excl_typ, label in [
-            ("G",   "Fix gantry sag/flex"),
-            ("C",   "Fix collimator walk"),
-            ("T",   "Fix table eccentricity"),
-        ]:
-            remaining = [(i, r) for i, r in enumerate(self.results)
-                         if self._classify(r) != excl_typ]
-            if len(remaining) < 3:
-                proj_rows.append((label, current_walk, None, "Need ≥3 images"))
-                continue
-            meas = [
-                WLMeasurement(
-                    gantry_deg=r.gantry_angle,
-                    collimator_deg=r.collimator_angle,
-                    couch_deg=r.table_angle,
-                    du=self._effective_offsets(r)[0],
-                    dv=self._effective_offsets(r)[1],
-                )
-                for _, r in remaining
-            ]
-            try:
-                res = _find_bb(meas)
-                proj_rows.append((label, current_walk, res.max_residual_2d, ""))
-            except Exception:
-                proj_rows.append((label, current_walk, None, "Error"))
-
-        self.proj_table.setRowCount(len(proj_rows))
-        for row_i, (label, curr, proj, note) in enumerate(proj_rows):
-            self.proj_table.setItem(row_i, 0, QTableWidgetItem(label))
-            self.proj_table.setItem(row_i, 1, QTableWidgetItem(f"{curr:.3f} mm"))
-            if proj is not None:
-                gain = curr - proj
-                proj_item = QTableWidgetItem(f"{proj:.3f} mm")
-                proj_item.setTextAlignment(Qt.AlignCenter)
-                if proj < curr - 0.01:
-                    proj_item.setBackground(Qt.green)
-                elif proj > curr + 0.01:
-                    proj_item.setBackground(Qt.red)
-                self.proj_table.setItem(row_i, 2, proj_item)
-                gain_item = QTableWidgetItem(f"{gain:+.3f} mm")
-                gain_item.setTextAlignment(Qt.AlignCenter)
-                self.proj_table.setItem(row_i, 3, gain_item)
-            else:
-                self.proj_table.setItem(row_i, 2, QTableWidgetItem(note))
-                self.proj_table.setItem(row_i, 3, QTableWidgetItem("--"))
 
 
 def main():
